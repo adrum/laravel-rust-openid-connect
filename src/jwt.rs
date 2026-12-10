@@ -108,6 +108,8 @@ pub(crate) struct Jwk {
     pub alg: Option<String>,
     #[serde(rename = "use")]
     pub usage: Option<String>,
+    #[serde(default)]
+    pub key_ops: Option<Vec<String>>,
     pub n: Option<String>,
     pub e: Option<String>,
     pub crv: Option<String>,
@@ -263,6 +265,7 @@ mod tests {
             kid: kid.map(str::to_owned),
             alg: None,
             usage: None,
+            key_ops: None,
             n: None,
             e: None,
             crv: Some("P-256".into()),

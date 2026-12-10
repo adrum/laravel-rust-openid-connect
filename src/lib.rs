@@ -26,10 +26,14 @@
 //! [`logout`] sends the browser to the provider's end session endpoint, and the package's
 //! `POST /auth/{provider}/backchannel-logout` route dispatches [`BackchannelLogout`] when the
 //! provider ends a session.
+//!
+//! [`id_jag`] lets the application's own token endpoint accept ID-JAGs from trusted IdPs, for MCP
+//! Enterprise-Managed Authorization. It's off unless `OIDC_JWT_BEARER_ID_JAG_ENABLED` is set.
 
 mod config;
 mod discovery;
 mod driver;
+pub mod id_jag;
 mod jwt;
 mod logout;
 mod provider;

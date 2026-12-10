@@ -104,6 +104,91 @@ pub async fn end_sessions(logout: Event<BackchannelLogout>) -> laravel::Result<(
 
 The replay check stores each token's `jti` in the cache, so use a shared store such as Redis or the database when you run more than one process.
 
+## Accepting ID-JAGs (Enterprise-Managed Authorization)
+
+An app that runs its own OAuth authorization server, such as one in front of an MCP server, can accept Identity Assertion JWT Authorization Grants (ID-JAGs) from IdPs it trusts. This is the receiving side of [MCP Enterprise-Managed Authorization](https://modelcontextprotocol.io/extensions/auth/enterprise-managed-authorization) and [draft-ietf-oauth-identity-assertion-authz-grant](https://datatracker.ietf.org/doc/draft-ietf-oauth-identity-assertion-authz-grant/). The client trades an ID-JAG for an access token, and the user never has to click Connect.
+
+It's off by default. Turn it on and name the issuers you trust:
+
+```ini
+OIDC_JWT_BEARER_ID_JAG_ENABLED=true
+OIDC_JWT_BEARER_ID_JAG_RESOURCES=https://app.example.com/mcp
+OIDC_JWT_BEARER_ID_JAG_TRUSTED_ISSUERS=acme-id
+
+OIDC_JWT_BEARER_ID_JAG_ACME_ID_ISSUER=https://id.example.com
+OIDC_JWT_BEARER_ID_JAG_ACME_ID_SUBJECT_CLAIM=public_id
+OIDC_JWT_BEARER_ID_JAG_ACME_ID_ALLOW_EMAIL_FALLBACK=true
+
+# Optional, with their defaults
+OIDC_JWT_BEARER_ID_JAG_AUDIENCE=                  # this server's issuer; APP_URL without its trailing slash
+OIDC_JWT_BEARER_ID_JAG_ALGORITHMS=RS256,ES256     # also RS384, RS512
+OIDC_JWT_BEARER_ID_JAG_LEEWAY=60
+OIDC_JWT_BEARER_ID_JAG_MAX_LIFETIME=600
+OIDC_JWT_BEARER_ID_JAG_DEFAULT_RESOURCE=
+OIDC_JWT_BEARER_ID_JAG_ISSUE_REFRESH_TOKEN=false
+OIDC_JWT_BEARER_ID_JAG_REQUIRE_CONFIDENTIAL_CLIENT=true
+OIDC_JWT_BEARER_ID_JAG_JWKS_CACHE_TTL=3600
+OIDC_JWT_BEARER_ID_JAG_ALLOW_PRIVATE_HOSTS=false  # local development only
+
+# Optional, for each trusted issuer
+OIDC_JWT_BEARER_ID_JAG_ACME_ID_JWKS_URI=             # otherwise discovered
+OIDC_JWT_BEARER_ID_JAG_ACME_ID_ALLOWED_CLIENT_IDS=   # empty allows any client
+OIDC_JWT_BEARER_ID_JAG_ACME_ID_TRUST_UNVERIFIED_EMAIL=false
+```
+
+These names match openid-connect (PHP) and oidc-go. A mistake in them stops the app from booting while ID-JAGs are enabled.
+
+The package doesn't run a token endpoint. Yours authenticates the client and calls `id_jag::verify`. Then it issues an access token whose audience is the grant's `resource`, with the grant's `scopes` narrowed to what the client may have:
+
+```rust
+use laravel_openid_connect::id_jag::{self, Subject, SubjectResolver, TokenRequest};
+
+struct Users;
+
+impl SubjectResolver for Users {
+    type User = User;
+
+    async fn resolve(&self, subject: Subject<'_>) -> laravel::Result<Option<User>> {
+        if let Some(user) = User::by_issuer_subject(&subject.issuer.issuer, subject.subject).await? {
+            return Ok(Some(user));
+        }
+        match subject.email_fallback() {
+            Some(email) => User::by_email(email).await,
+            None => Ok(None),
+        }
+    }
+}
+
+// For grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer, once the client is authenticated:
+let request = TokenRequest::new(&form.assertion, &client.id, client.confidential)
+    .scope(form.scope.as_deref())
+    .resource(form.resource.as_deref());
+let grant = match id_jag::verify(&request, &Users).await {
+    Ok(grant) => grant,
+    Err(error) => return Ok(error.into_response()),
+};
+```
+
+How the resolver should behave:
+
+- Match users on the issuer and its subject claim first. Fall back to email only through `email_fallback()`. That requires the issuer's `ALLOW_EMAIL_FALLBACK`, plus `email_verified: true` or `TRUST_UNVERIFIED_EMAIL`.
+- It may create users, but it must look before it creates. A replayed ID-JAG can reach it twice before its `jti` is spent.
+- Returning `None` refuses the request with `access_denied`.
+
+Merge `id_jag::metadata()` into your authorization server metadata. It adds the JWT bearer grant type and `authorization_grant_profiles_supported`.
+
+What gets checked:
+
+- The header's `typ` and `alg`, the trusted `iss`, and that there's no `cnf`.
+- The issuer's key and the signature, an `aud` of exactly this server, and the times.
+- The `client_id` matches the authenticated client, and the issuer allows that client.
+- The resource and scopes are ones this server serves and the ID-JAG grants.
+- The `jti`, spent last, so a refused scope or resource leaves the ID-JAG usable.
+
+Responses for a bad assertion only ever say `invalid_grant`. The reason is logged, and `Error::InvalidGrant` holds its code.
+
+Each issuer's keys come from its `JWKS_URI`, or from its `oauth-authorization-server` metadata and then its `openid-configuration`. They're fetched only over HTTPS from public addresses, checked after DNS resolution, and redirects aren't followed. As with back-channel logout, spent `jti`s live in the cache, so use a shared store when you run more than one process.
+
 ## Limitations
 
 These come from laravel-rust 0.1.4, whose `social::Tokens` doesn't expose the raw ID token:

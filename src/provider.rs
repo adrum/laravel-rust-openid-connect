@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use laravel::auth::social::Provider;
 use laravel::config::{Config, Env};
-use laravel::container::Registrar;
+use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 use laravel::http::middleware::PreventRequestForgery;
 use laravel::prelude::*;
@@ -13,6 +13,7 @@ use laravel::prelude::*;
 use crate::OpenIdConnectConfig;
 use crate::discovery::{self, Issuer, Issuers};
 use crate::driver::OpenIdDriver;
+use crate::id_jag::{IdJagConfig, IdJagKeys};
 use crate::logout;
 
 /// The OpenID Connect service provider. It registers each configured provider with social login,
@@ -29,6 +30,7 @@ pub struct OpenIdConnect;
 impl ServiceProvider for OpenIdConnect {
     fn config(&self, config: &mut Config, env: &Env) {
         config.set(OpenIdConnectConfig::from_env(env));
+        config.set(IdJagConfig::from_env(env));
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -45,6 +47,7 @@ impl ServiceProvider for OpenIdConnect {
         }
 
         app.instance(Issuers(issuers));
+        app.instance(IdJagKeys::default());
         app.ticks()
             .every(1.hour(), discovery::refresh)
             .name("openid-connect:discover")
@@ -55,5 +58,13 @@ impl ServiceProvider for OpenIdConnect {
                 .post("/auth/{provider}/backchannel-logout", logout::backchannel)
                 .without_middleware::<PreventRequestForgery>();
         });
+    }
+
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        let _ = app;
+        laravel::config()
+            .section::<IdJagConfig>()
+            .validate()
+            .map_err(laravel::Error::msg)
     }
 }
