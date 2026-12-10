@@ -242,7 +242,7 @@ Issuers' metadata and keys are fetched over HTTPS from public addresses only, wi
 
 ## Limitations
 
-These come from laravel-rust 0.1.4, whose `social::Tokens` doesn't expose the raw ID token:
+These come from laravel-rust 0.2, whose `social::Tokens` doesn't expose the raw ID token:
 
 - The ID token's signature isn't checked. It comes straight from the token endpoint over TLS, which OpenID Connect Core 3.1.3.7 accepts instead.
 - Logout can't send `id_token_hint` on its own. Providers that require it may ask the user to confirm and ignore `return_to`. Pass a token with `.id_token_hint(..)` if you have one.
