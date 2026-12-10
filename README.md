@@ -104,62 +104,23 @@ pub async fn end_sessions(logout: Event<BackchannelLogout>) -> laravel::Result<(
 
 The replay check stores each token's `jti` in the cache, so use a shared store such as Redis or the database when you run more than one process.
 
-## Accepting ID-JAGs (Enterprise-Managed Authorization)
+## Enterprise-managed authorization (ID-JAG)
 
-An app that runs its own OAuth authorization server, such as one in front of an MCP server, can accept Identity Assertion JWT Authorization Grants (ID-JAGs) from IdPs it trusts. This is the receiving side of [MCP Enterprise-Managed Authorization](https://modelcontextprotocol.io/extensions/auth/enterprise-managed-authorization) and [draft-ietf-oauth-identity-assertion-authz-grant](https://datatracker.ietf.org/doc/draft-ietf-oauth-identity-assertion-authz-grant/). The client trades an ID-JAG for an access token, and the user never has to click Connect.
+An app that serves MCP tools behind its own authorization server can accept [ID-JAGs](https://datatracker.ietf.org/doc/draft-ietf-oauth-identity-assertion-authz-grant/). These are the assertions an enterprise IdP issues for [MCP Enterprise-Managed Authorization](https://modelcontextprotocol.io/extensions/auth/enterprise-managed-authorization). The user signs in at the IdP once. A client such as an MCP gateway trades that sign-in for an ID-JAG for each app. It presents the ID-JAG at the app's token endpoint in the JWT bearer grant (RFC 7523) and gets an access token, so the user never connects the app by hand.
 
-It's off by default. Turn it on and name the issuers you trust:
+This package is the receiving side, in the app that provides the tools. The IdP issues the ID-JAGs, and the client only sends two requests, so neither needs it. The checks, settings and logged reasons match [openid-connect](https://github.com/adrum/openid-connect) for PHP and [openid-connect-go](https://github.com/adrum/openid-connect-go). All three run the same conformance cases, here in `tests/fixtures/id_jag_vectors.json`.
 
-```ini
-OIDC_JWT_BEARER_ID_JAG_ENABLED=true
-OIDC_JWT_BEARER_ID_JAG_RESOURCES=https://app.example.com/mcp
-OIDC_JWT_BEARER_ID_JAG_TRUSTED_ISSUERS=acme-id
+### With your authorization server
 
-OIDC_JWT_BEARER_ID_JAG_ACME_ID_ISSUER=https://id.example.com
-OIDC_JWT_BEARER_ID_JAG_ACME_ID_SUBJECT_CLAIM=public_id
-OIDC_JWT_BEARER_ID_JAG_ACME_ID_ALLOW_EMAIL_FALLBACK=true
+Laravel for Rust has no OAuth server, so the package doesn't answer `/oauth/token` itself. Your token endpoint handles `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`:
 
-# Optional, with their defaults
-OIDC_JWT_BEARER_ID_JAG_AUDIENCE=                  # this server's issuer; APP_URL without its trailing slash
-OIDC_JWT_BEARER_ID_JAG_ALGORITHMS=RS256,ES256     # also RS384, RS512
-OIDC_JWT_BEARER_ID_JAG_LEEWAY=60
-OIDC_JWT_BEARER_ID_JAG_MAX_LIFETIME=600
-OIDC_JWT_BEARER_ID_JAG_DEFAULT_RESOURCE=
-OIDC_JWT_BEARER_ID_JAG_ISSUE_REFRESH_TOKEN=false
-OIDC_JWT_BEARER_ID_JAG_REQUIRE_CONFIDENTIAL_CLIENT=true
-OIDC_JWT_BEARER_ID_JAG_JWKS_CACHE_TTL=3600
-OIDC_JWT_BEARER_ID_JAG_ALLOW_PRIVATE_HOSTS=false  # local development only
-
-# Optional, for each trusted issuer
-OIDC_JWT_BEARER_ID_JAG_ACME_ID_JWKS_URI=             # otherwise discovered
-OIDC_JWT_BEARER_ID_JAG_ACME_ID_ALLOWED_CLIENT_IDS=   # empty allows any client
-OIDC_JWT_BEARER_ID_JAG_ACME_ID_TRUST_UNVERIFIED_EMAIL=false
-```
-
-These names match openid-connect (PHP) and oidc-go. A mistake in them stops the app from booting while ID-JAGs are enabled.
-
-The package doesn't run a token endpoint. Yours authenticates the client and calls `id_jag::verify`. Then it issues an access token whose audience is the grant's `resource`, with the grant's `scopes` narrowed to what the client may have:
+1. It authenticates the client.
+2. It calls `id_jag::verify`.
+3. It issues an access token for the returned `Grant`. The token's `aud` must name `grant.resource`. Its scopes are `grant.scopes`, narrowed to what the client may have. Refuse the token on other resources' routes.
 
 ```rust
-use laravel_openid_connect::id_jag::{self, Subject, SubjectResolver, TokenRequest};
+use laravel_openid_connect::id_jag::{self, TokenRequest};
 
-struct Users;
-
-impl SubjectResolver for Users {
-    type User = User;
-
-    async fn resolve(&self, subject: Subject<'_>) -> laravel::Result<Option<User>> {
-        if let Some(user) = User::by_issuer_subject(&subject.issuer.issuer, subject.subject).await? {
-            return Ok(Some(user));
-        }
-        match subject.email_fallback() {
-            Some(email) => User::by_email(email).await,
-            None => Ok(None),
-        }
-    }
-}
-
-// For grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer, once the client is authenticated:
 let request = TokenRequest::new(&form.assertion, &client.id, client.confidential)
     .scope(form.scope.as_deref())
     .resource(form.resource.as_deref());
@@ -169,25 +130,115 @@ let grant = match id_jag::verify(&request, &Users).await {
 };
 ```
 
-How the resolver should behave:
+A refusal renders as the token endpoint's OAuth error, with `Cache-Control: no-store`. Merge `id_jag::metadata()` into your `/.well-known/oauth-authorization-server`. It adds the JWT bearer grant type and `authorization_grant_profiles_supported: ["urn:ietf:params:oauth:grant-profile:id-jag"]`. Add a refresh token only when `grant.refresh_token` is set.
 
-- Match users on the issuer and its subject claim first. Fall back to email only through `email_fallback()`. That requires the issuer's `ALLOW_EMAIL_FALLBACK`, plus `email_verified: true` or `TRUST_UNVERIFIED_EMAIL`.
-- It may create users, but it must look before it creates. A replayed ID-JAG can reach it twice before its `jti` is spent.
-- Returning `None` refuses the request with `access_denied`.
+### Settings
 
-Merge `id_jag::metadata()` into your authorization server metadata. It adds the JWT bearer grant type and `authorization_grant_profiles_supported`.
+```ini
+OIDC_JWT_BEARER_ID_JAG_ENABLED=true
+OIDC_JWT_BEARER_ID_JAG_RESOURCES=https://app.example.com/mcp
+OIDC_JWT_BEARER_ID_JAG_TRUSTED_ISSUERS=acme-id
 
-What gets checked:
+OIDC_JWT_BEARER_ID_JAG_ACME_ID_ISSUER=https://id.example.com
+OIDC_JWT_BEARER_ID_JAG_ACME_ID_SUBJECT_CLAIM=public_id
+OIDC_JWT_BEARER_ID_JAG_ACME_ID_ALLOW_EMAIL_FALLBACK=true
+OIDC_JWT_BEARER_ID_JAG_ACME_ID_ALLOWED_CLIENT_IDS=9f1c...
+```
 
-- The header's `typ` and `alg`, the trusted `iss`, and that there's no `cnf`.
-- The issuer's key and the signature, an `aud` of exactly this server, and the times.
-- The `client_id` matches the authenticated client, and the issuer allows that client.
-- The resource and scopes are ones this server serves and the ID-JAG grants.
-- The `jti`, spent last, so a refused scope or resource leaves the ID-JAG usable.
+| Variable (`OIDC_JWT_BEARER_ID_JAG_…`) | Default | |
+|---|---|---|
+| `ENABLED` | `false` | Accept ID-JAGs |
+| `AUDIENCE` | `APP_URL` | This authorization server's issuer, which an ID-JAG's `aud` must equal exactly. `APP_URL` loses its trailing slash |
+| `ALGORITHMS` | `RS256,ES256` | Also `RS384` or `RS512`; never `none` or HMAC |
+| `LEEWAY` | `60` | Seconds of clock drift allowed on `exp`, `iat` and `nbf` |
+| `MAX_LIFETIME` | `600` | The longest an ID-JAG may be valid for, in seconds |
+| `RESOURCES` | none | The resources tokens may be for, such as the MCP server's URL |
+| `DEFAULT_RESOURCE` | none | The resource when neither the ID-JAG nor the request names one |
+| `ISSUE_REFRESH_TOKEN` | `false` | Add a refresh token; the client should present a new ID-JAG instead |
+| `REQUIRE_CONFIDENTIAL_CLIENT` | `true` | Refuse public clients with `unauthorized_client` |
+| `JWKS_CACHE_TTL` | `3600` | Seconds an issuer's keys are kept |
+| `ALLOW_PRIVATE_HOSTS` | `false` | Fetch issuers' keys from private addresses and over plain HTTP, for local development only |
+| `TRUSTED_ISSUERS` | none | The IdPs to trust, by name, separated by commas or spaces |
 
-Responses for a bad assertion only ever say `invalid_grant`. The reason is logged, and `Error::InvalidGrant` holds its code.
+Each trusted issuer reads `OIDC_JWT_BEARER_ID_JAG_{NAME}_…`, where `{NAME}` is the name in capitals with dashes as underscores:
 
-Each issuer's keys come from its `JWKS_URI`, or from its `oauth-authorization-server` metadata and then its `openid-configuration`. They're fetched only over HTTPS from public addresses, checked after DNS resolution, and redirects aren't followed. As with back-channel logout, spent `jti`s live in the cache, so use a shared store when you run more than one process.
+- `ISSUER` is required.
+- `JWKS_URI`, when empty, is found from the issuer's RFC 8414 metadata, then its OpenID Connect discovery.
+- `ALLOWED_CLIENT_IDS`, when empty, allows any client.
+- `SUBJECT_CLAIM` defaults to `sub`.
+- `ALLOW_EMAIL_FALLBACK` and `TRUST_UNVERIFIED_EMAIL` both default to `false`.
+
+The same fields are on the `IdJagConfig` config section. While ID-JAGs are enabled, settings that can't work stop the app from booting. These include:
+
+- a missing audience
+- an unsupported algorithm
+- a default resource that isn't served
+- an issuer trusted twice
+- an issuer without `ISSUER`
+- two names that read the same variables, such as `acme-id` and `acme_id`
+
+### Finding the user
+
+`verify` takes a `SubjectResolver`. It gets a `Subject`:
+
+- the trusted issuer
+- the value of its `SUBJECT_CLAIM`
+- the `email`
+- `email_fallback_allowed`, which is set only when the issuer allows the fallback and `email_verified` is JSON `true`, or the issuer is trusted with unverified emails
+
+Match the subject first, and the email only when the fallback is allowed. `email_fallback()` returns the email only in that case. Return `None` when there's no user, which refuses the request with `access_denied`. The resolver may create the user, but two requests replaying one ID-JAG can both reach it, so find before you create:
+
+```rust
+use laravel_openid_connect::id_jag::{Subject, SubjectResolver};
+
+struct Users;
+
+impl SubjectResolver for Users {
+    type User = User;
+
+    async fn resolve(&self, subject: Subject<'_>) -> laravel::Result<Option<User>> {
+        if let Some(user) = User::by_public_id(subject.subject).await? {
+            return Ok(Some(user));
+        }
+        match subject.email_fallback() {
+            Some(email) => User::by_email(email).await,
+            None => Ok(None),
+        }
+    }
+}
+```
+
+### What's checked
+
+An ID-JAG is refused with `invalid_grant` unless all of these hold:
+
+- its header's `typ` is `oauth-id-jag+jwt` and its `alg` is allowed
+- its `iss` is a trusted issuer
+- it has no `cnf`, since sender-constrained ID-JAGs aren't supported
+- it's signed by a key the issuer publishes
+- it has `iss`, `sub`, `aud`, `client_id`, `jti`, `exp` and `iat`
+- its `aud` is this server alone
+- it's current and valid for no longer than `MAX_LIFETIME`
+- its `client_id` is the client that authenticated
+
+The client only ever learns `The assertion is invalid.`. The reason is logged and carried by `Error::InvalidGrant`: `malformed`, `typ`, `alg`, `iss`, `cnf`, `kid`, `jwks`, `jwk`, `signature`, `claims`, `aud`, `exp`, `iat`, `nbf`, `lifetime`, `client_id`, `resource`, `scope` or `replay`.
+
+The issuer's keys must also hold up. An RSA key needs at least 2048 bits and an odd exponent of at least 3. An EC key must be a valid P-256 point. A key's `use`, `key_ops` and `alg` must allow verifying with the token's algorithm. Without a `kid`, the issuer must publish exactly one key.
+
+A valid ID-JAG can still be refused:
+
+- A client the issuer doesn't allow, or a user the resolver doesn't find, gets `access_denied`.
+- The token's resource must be one of `RESOURCES`, or the request gets `invalid_target`. The resource is the ID-JAG's, which the request may repeat but not change. Without one, it's the request's, then `DEFAULT_RESOURCE`.
+- Requested scopes must be among the ID-JAG's, or the request gets `invalid_scope`. With none requested, the token gets the ID-JAG's.
+
+The `jti` is spent last, in the cache until the ID-JAG expires. A request refused for its scope, resource or user can be corrected, and a replay gets `invalid_grant`. Use a shared cache store, such as Redis or the database, when you run more than one process.
+
+Issuers' metadata and keys are fetched over HTTPS from public addresses only, without following redirects or using a proxy. The address is checked as the connection is made, so a name can't resolve to a public address for the check and a private one for the connection. `ALLOW_PRIVATE_HOSTS` turns this off for local development.
+
+### Differences from the PHP and Go libraries
+
+- `ES384` and P-384 keys aren't supported. Listing `ES384` in `ALGORITHMS` stops the app from booting.
+- The package doesn't issue tokens or authenticate clients, so it doesn't check tokens on your routes either. Your authorization server does all three.
 
 ## Limitations
 
