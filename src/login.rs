@@ -397,7 +397,7 @@ pub(crate) async fn token_request(
     action: &str,
 ) -> Result<Value, social::Error> {
     let mut request = issuer.http().post(endpoint).accept_json();
-    match token_auth_method(metadata, client) {
+    match token_auth_method(issuer, metadata, client) {
         TokenAuthMethod::None => form.push(("client_id", client.client_id.clone())),
         TokenAuthMethod::ClientSecretPost => {
             form.push(("client_id", client.client_id.clone()));
@@ -449,10 +449,16 @@ pub(crate) enum TokenAuthMethod {
     ClientSecretPost,
 }
 
-/// `client_secret_basic` when the provider advertises it, and otherwise `client_secret_post`.
-fn token_auth_method(metadata: &Metadata, client: &Credentials) -> TokenAuthMethod {
+/// The configured method, else `client_secret_basic` when the provider advertises it, and otherwise
+/// `client_secret_post`. A client without a secret is public.
+fn token_auth_method(issuer: &Issuer, metadata: &Metadata, client: &Credentials) -> TokenAuthMethod {
     if client.client_secret.is_empty() {
         return TokenAuthMethod::None;
+    }
+    match issuer.settings().token_auth_method {
+        Some(crate::TokenAuthMethod::ClientSecretBasic) => return TokenAuthMethod::ClientSecretBasic,
+        Some(crate::TokenAuthMethod::ClientSecretPost) => return TokenAuthMethod::ClientSecretPost,
+        None => {}
     }
     if metadata
         .token_endpoint_auth_methods_supported

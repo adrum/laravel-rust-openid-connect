@@ -358,3 +358,25 @@ async fn a_plaintext_issuer_is_refused(app: Application) {
     assert!(response.text().contains("must use https"));
     provider.http.assert_nothing_sent();
 }
+
+fn with_post_auth() -> Application {
+    common::configure()
+        .with_envs([("ACME_TOKEN_AUTH_METHOD", "client_secret_post")])
+        .create()
+}
+
+#[laravel::test(app = with_post_auth)]
+async fn the_app_can_choose_the_token_auth_method(app: Application) {
+    let provider = FakeProvider::new();
+    provider.change(|idp| {
+        idp.discovery["token_endpoint_auth_methods_supported"] = json!(["client_secret_basic", "client_secret_post"]);
+    });
+
+    provider.log_in(&app).await.assert_ok();
+
+    provider.http.assert_sent(|request| {
+        request.url() == format!("{ISSUER}/oauth/token")
+            && request.header("authorization").is_none()
+            && request.data()["client_secret"] == "secret"
+    });
+}

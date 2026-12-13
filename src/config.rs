@@ -57,6 +57,10 @@ pub struct ProviderConfig {
     /// A PEM public key or certificate that verifies the provider's tokens instead of the keys at
     /// its `jwks_uri`. Read from `{PROVIDER}_JWT_PUBLIC_KEY`, where `\n` may stand for line breaks.
     pub jwt_public_key: Option<String>,
+    /// How the client authenticates at the token endpoint. When `None`, `client_secret_basic` if
+    /// the provider advertises it, and otherwise `client_secret_post`. Read from
+    /// `{PROVIDER}_TOKEN_AUTH_METHOD`.
+    pub token_auth_method: Option<TokenAuthMethod>,
     /// Whether to add the user info endpoint's claims to the profile. Read from
     /// `{PROVIDER}_USER_INFO`, on unless set to `false`.
     pub user_info: Option<bool>,
@@ -92,6 +96,27 @@ impl ProviderConfig {
             }
         }
         scopes
+    }
+}
+
+/// How the client authenticates at the provider's token endpoint (OpenID Connect Core 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenAuthMethod {
+    /// The client ID and secret in an HTTP Basic `Authorization` header.
+    ClientSecretBasic,
+    /// The client ID and secret in the form.
+    ClientSecretPost,
+}
+
+impl TokenAuthMethod {
+    /// The method by its name in OpenID Connect, such as `client_secret_basic`.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim() {
+            "client_secret_basic" => Some(Self::ClientSecretBasic),
+            "client_secret_post" => Some(Self::ClientSecretPost),
+            _ => None,
+        }
     }
 }
 
@@ -132,6 +157,15 @@ impl ProviderConfig {
             scopes: list("SCOPES"),
             jwt_algorithm: list("JWT_ALGORITHM"),
             jwt_public_key: string("JWT_PUBLIC_KEY"),
+            token_auth_method: string("TOKEN_AUTH_METHOD").and_then(|method| {
+                let parsed = TokenAuthMethod::parse(&method);
+                if parsed.is_none() {
+                    tracing::warn!(
+                        "{prefix}_TOKEN_AUTH_METHOD is `{method}`: use client_secret_basic or client_secret_post"
+                    );
+                }
+                parsed
+            }),
             user_info: env.get(&format!("{prefix}_USER_INFO")),
             post_logout_redirect_uri: string("POST_LOGOUT_REDIRECT_URI"),
         }
@@ -167,6 +201,8 @@ mod tests {
             ("OKTA_BASE_URL", "https://example.okta.com"),
             ("OKTA_USER_INFO", "false"),
             ("OKTA_JWT_ALGORITHM", "RS256, ES256"),
+            ("OKTA_TOKEN_AUTH_METHOD", "client_secret_post"),
+            ("ACME_ID_TOKEN_AUTH_METHOD", "private_key_jwt"),
         ]));
 
         let acme = &config.providers["acme-id"];
@@ -179,6 +215,8 @@ mod tests {
         assert_eq!(okta.user_info, Some(false));
         assert_eq!(okta.jwt_algorithm, ["RS256", "ES256"]);
         assert_eq!(okta.issuer, None);
+        assert_eq!(okta.token_auth_method, Some(TokenAuthMethod::ClientSecretPost));
+        assert_eq!(acme.token_auth_method, None);
         assert_eq!(okta.all_scopes(), ["openid", "email", "profile"]);
     }
 

@@ -37,7 +37,7 @@ mod logout;
 mod pem;
 mod provider;
 
-pub use config::{OpenIdConnectConfig, ProviderConfig};
+pub use config::{OpenIdConnectConfig, ProviderConfig, TokenAuthMethod};
 pub use discovery::{Issuer, Issuers, Metadata, issuer};
 pub use login::{Connection, User, connection, redirect, user};
 pub use logout::{BackchannelLogout, PendingLogout, backchannel, logout, validate_logout_state};

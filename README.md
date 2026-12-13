@@ -83,7 +83,7 @@ pub async fn callback(Params(provider): Params<Provider>, request: Request) -> l
 }
 ```
 
-`user` checks the callback's `state`, exchanges the code with the PKCE verifier, and verifies the ID token: its signature against the provider's JWKS, `iss`, `aud`, `azp`, `exp` (required), `nbf` and `iat`, the login's `nonce` (used once), `at_hash`, and `sub`. The token endpoint gets the client's credentials with `client_secret_basic` when the provider advertises it, and in the form otherwise. The user has:
+`user` checks the callback's `state`, exchanges the code with the PKCE verifier, and verifies the ID token: its signature against the provider's JWKS, `iss`, `aud`, `azp`, `exp` (required), `nbf` and `iat`, the login's `nonce` (used once), `at_hash`, and `sub`. The token endpoint gets the client's credentials as `{PROVIDER}_TOKEN_AUTH_METHOD` says (`client_secret_basic` or `client_secret_post`), else with `client_secret_basic` when the provider advertises it, and in the form otherwise. Basic credentials are form-encoded first (RFC 6749 2.3.1), so any secret works. The user has:
 
 - `id`: the user's `sub`
 - `email`, `email_verified`, and `verified_email()`, the address only when the provider sent `email_verified: true`
