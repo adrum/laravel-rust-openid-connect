@@ -156,6 +156,41 @@ impl Connection {
         self
     }
 
+    /// Gets fresh tokens with a refresh token, and returns the token endpoint's response, such as
+    /// `{"access_token": .., "refresh_token": .., "expires_in": ..}`. Ask for the `offline_access`
+    /// scope to get a refresh token from most providers.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a `404` when no OpenID Connect provider is registered under the name or its
+    /// client isn't configured, and a `502` when the provider can't be reached or refuses.
+    pub async fn refresh_token(&self, refresh_token: &str) -> Result<Value, social::Error> {
+        let issuer = self.issuer().await?;
+        refresh(&issuer, configured(&issuer)?, refresh_token).await
+    }
+
+    /// Revokes an access or refresh token at the provider's revocation endpoint (RFC 7009), such
+    /// as the user's refresh token when they log out, so it dies now rather than when it expires.
+    /// `hint` is `refresh_token`, `access_token`, or empty. Returns whether the provider answered
+    /// `200` or `204`, which it does even for a token already revoked, so `false` means it refused,
+    /// such as the client's credentials. Treat it as best effort, and don't fail a logout over it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a `404` when no OpenID Connect provider is registered under the name or its
+    /// client isn't configured, and a `502` when the provider has no revocation endpoint or can't
+    /// be reached.
+    pub async fn revoke(&self, token: &str, hint: &str) -> Result<bool, social::Error> {
+        let issuer = self.issuer().await?;
+        revoke(&issuer, configured(&issuer)?, token, hint).await
+    }
+
+    async fn issuer(&self) -> Result<std::sync::Arc<Issuer>, social::Error> {
+        issuer(self.provider.clone())
+            .await
+            .map_err(|_| social::Error::UnknownProvider(self.provider.clone()))
+    }
+
     fn uses_nonce(&self, issuer: &Issuer) -> bool {
         !self.stateless && self.nonce && issuer.settings().use_nonce.unwrap_or(true)
     }
@@ -254,9 +289,7 @@ impl Connection {
     /// and [`social::Error::Provider`] (a `502`) when the provider reports an error or anything it
     /// sent fails a check.
     pub async fn user(&self, request: &Request) -> Result<User, social::Error> {
-        let issuer = issuer(self.provider.clone())
-            .await
-            .map_err(|_| social::Error::UnknownProvider(self.provider.clone()))?;
+        let issuer = self.issuer().await?;
         let client = configured(&issuer)?;
         let metadata = issuer.ensure().await?;
         let session = request.session().ok();
@@ -472,25 +505,10 @@ pub(crate) async fn token_request(
     metadata: &Metadata,
     client: &Credentials,
     endpoint: &str,
-    mut form: Vec<(&'static str, String)>,
+    form: Vec<(&'static str, String)>,
     action: &str,
 ) -> Result<Value, social::Error> {
-    let mut request = issuer.http().post(endpoint).accept_json();
-    match token_auth_method(issuer, metadata, client) {
-        TokenAuthMethod::None => form.push(("client_id", client.client_id.clone())),
-        TokenAuthMethod::ClientSecretPost => {
-            form.push(("client_id", client.client_id.clone()));
-            form.push(("client_secret", client.client_secret.clone()));
-        }
-        TokenAuthMethod::ClientSecretBasic => {
-            request = request.header("authorization", basic_auth(client));
-        }
-    }
-    let response = request
-        .form(&form)
-        .send()
-        .await
-        .map_err(|error| issuer.error(format!("couldn't reach {endpoint}: {error}")))?;
+    let response = client_request(issuer, metadata, client, endpoint, form).await?;
 
     let body: Value = response.json().unwrap_or_default();
     // Some providers answer an error with a `200`...
@@ -517,6 +535,59 @@ pub(crate) async fn token_request(
     }
 
     Ok(body)
+}
+
+/// Posts a form to one of the provider's endpoints with the client's credentials.
+async fn client_request(
+    issuer: &Issuer,
+    metadata: &Metadata,
+    client: &Credentials,
+    endpoint: &str,
+    mut form: Vec<(&'static str, String)>,
+) -> Result<laravel::http::client::Response, social::Error> {
+    let mut request = issuer.http().post(endpoint).accept_json();
+    match token_auth_method(issuer, metadata, client) {
+        TokenAuthMethod::None => form.push(("client_id", client.client_id.clone())),
+        TokenAuthMethod::ClientSecretPost => {
+            form.push(("client_id", client.client_id.clone()));
+            form.push(("client_secret", client.client_secret.clone()));
+        }
+        TokenAuthMethod::ClientSecretBasic => {
+            request = request.header("authorization", basic_auth(client));
+        }
+    }
+
+    request
+        .form(&form)
+        .send()
+        .await
+        .map_err(|error| issuer.error(format!("couldn't reach {endpoint}: {error}")))
+}
+
+/// Refreshes the user's tokens at the token endpoint, as [`Connection::refresh_token`] does.
+async fn refresh(issuer: &Issuer, client: &Credentials, refresh_token: &str) -> Result<Value, social::Error> {
+    let metadata = issuer.ensure().await?;
+    let form = vec![
+        ("grant_type", "refresh_token".to_owned()),
+        ("refresh_token", refresh_token.to_owned()),
+    ];
+
+    token_request(issuer, &metadata, client, &metadata.token_endpoint, form, "refresh").await
+}
+
+/// Revokes a token at the revocation endpoint, as [`Connection::revoke`] does.
+async fn revoke(issuer: &Issuer, client: &Credentials, token: &str, hint: &str) -> Result<bool, social::Error> {
+    let metadata = issuer.ensure().await?;
+    let Some(endpoint) = &metadata.revocation_endpoint else {
+        return Err(issuer.error("has no revocation endpoint"));
+    };
+    let mut form = vec![("token", token.to_owned())];
+    if !hint.is_empty() {
+        form.push(("token_type_hint", hint.to_owned()));
+    }
+    let response = client_request(issuer, &metadata, client, endpoint, form).await?;
+
+    Ok(matches!(response.status().as_u16(), 200 | 204))
 }
 
 /// How the client authenticates at the token endpoint.

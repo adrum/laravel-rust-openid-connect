@@ -231,6 +231,27 @@ Logging out of your app first empties the session, and the state with it.
 
 Inertia visits get a `409` with `X-Inertia-Location`, so the browser leaves with a full page load.
 
+## Tokens
+
+To get fresh tokens with the user's refresh token (ask for `offline_access` to get one from most providers):
+
+```rust
+let tokens = laravel_openid_connect::connection("acme").refresh_token(&refresh_token).await?;
+// tokens["access_token"], tokens["refresh_token"], tokens["expires_in"]...
+```
+
+To revoke a token at the provider's revocation endpoint (RFC 7009), such as the refresh token when the user logs out, so it dies now rather than when it expires:
+
+```rust
+if let Err(error) = laravel_openid_connect::connection("acme").revoke(&refresh_token, "refresh_token").await {
+    laravel::report(error); // best effort: never block the logout on it
+}
+```
+
+`revoke` returns `Ok(true)` when the provider answers `200` or `204`, which it does even for a token already revoked, so `Ok(false)` means it refused, such as the client's credentials. A provider without a revocation endpoint, or one that can't be reached, fails.
+
+Access, refresh, and ID tokens are bearer credentials. To keep them past the session, such as to refresh or revoke from a queued job or back-channel logout, store them [encrypted](https://laravel.com/rust/docs/encryption) and never where JavaScript can read them.
+
 ## Back-channel logout
 
 The package registers `POST /auth/{provider}/backchannel-logout`. Register that URL with the provider as the client's back-channel logout URI. A verified logout token dispatches `BackchannelLogout`; your app ends the matching sessions in a listener:

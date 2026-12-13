@@ -156,6 +156,7 @@ pub fn discovery() -> Value {
         "userinfo_endpoint": format!("{ISSUER}/oauth/user"),
         "jwks_uri": format!("{ISSUER}/oauth/jwks"),
         "end_session_endpoint": format!("{ISSUER}/oauth/logout"),
+        "revocation_endpoint": format!("{ISSUER}/oauth/revoke"),
         "backchannel_logout_supported": true,
         "id_token_signing_alg_values_supported": ["RS256", "ES256"],
     })
@@ -293,6 +294,8 @@ pub struct FakeState {
     pub token_response: Value,
     pub nonce: Option<String>,
     pub challenge: Option<String>,
+    /// The revocation endpoint's status.
+    pub revocation: u16,
 }
 
 impl FakeProvider {
@@ -312,12 +315,14 @@ impl FakeProvider {
             }),
             nonce: None,
             challenge: None,
+            revocation: 200,
         }));
 
         let discovered = state.clone();
         let tokens = state.clone();
         let user_info = state.clone();
         let jwks = state.clone();
+        let revocation = state.clone();
         let http = client::fake()
             .with(
                 "id.example.test/*.well-known/openid-configuration",
@@ -331,6 +336,9 @@ impl FakeProvider {
             })
             .with("id.example.test/oauth/jwks", move |_: &client::Request| {
                 jwks.lock().unwrap().jwks.clone()
+            })
+            .with("id.example.test/oauth/revoke", move |_: &client::Request| {
+                revocation.lock().unwrap().revocation
             })
             .prevent_stray_requests();
 
