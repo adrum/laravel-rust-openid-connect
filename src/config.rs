@@ -46,8 +46,9 @@ pub struct ProviderConfig {
     /// The `iss` the provider's tokens must name, instead of the discovery document's `issuer`.
     /// Read from `{PROVIDER}_ISSUER` when `{PROVIDER}_BASE_URL` is set too.
     pub issuer: Option<String>,
-    /// Scopes every login asks for besides `openid`, `email`, and `profile`, such as `roles`.
-    /// Read from `{PROVIDER}_SCOPES`, separated by spaces or commas.
+    /// The scopes every login asks for, instead of `openid email profile`, such as
+    /// `openid email roles`. `openid` is always sent, since without it there's no ID token. Read
+    /// from `{PROVIDER}_SCOPES`, separated by whitespace or commas.
     pub scopes: Vec<String>,
     /// The algorithms the provider's tokens may be signed with, such as `RS256`. When empty, those
     /// the provider advertises, or else RS256. `none` and HMAC are never accepted. Read from
@@ -75,12 +76,19 @@ impl ProviderConfig {
         }
     }
 
-    /// The scopes every login asks for, the defaults first.
+    /// The scopes every login asks for: the configured ones, or else the defaults, with `openid`
+    /// first.
     pub(crate) fn all_scopes(&self) -> Vec<String> {
-        let mut scopes: Vec<String> = DEFAULT_SCOPES.map(str::to_owned).to_vec();
-        for scope in &self.scopes {
-            if !scopes.contains(scope) {
-                scopes.push(scope.clone());
+        let configured = if self.scopes.is_empty() {
+            DEFAULT_SCOPES.map(str::to_owned).to_vec()
+        } else {
+            self.scopes.clone()
+        };
+
+        let mut scopes = vec!["openid".to_owned()];
+        for scope in configured {
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
             }
         }
         scopes
@@ -154,7 +162,7 @@ mod tests {
             ("OIDC_PROVIDERS", "acme-id, okta"),
             ("ACME_ID_BASE_URL", "https://id.example.com"),
             ("ACME_ID_ISSUER", "https://issuer.example.com"),
-            ("ACME_ID_SCOPES", "roles, openid"),
+            ("ACME_ID_SCOPES", "email roles,\topenid"),
             ("ACME_ID_POST_LOGOUT_REDIRECT_URI", "/goodbye"),
             ("OKTA_BASE_URL", "https://example.okta.com"),
             ("OKTA_USER_INFO", "false"),
@@ -164,13 +172,14 @@ mod tests {
         let acme = &config.providers["acme-id"];
         assert_eq!(acme.base_url.as_deref(), Some("https://id.example.com"));
         assert_eq!(acme.issuer.as_deref(), Some("https://issuer.example.com"));
-        assert_eq!(acme.all_scopes(), ["openid", "email", "profile", "roles"]);
+        assert_eq!(acme.all_scopes(), ["openid", "email", "roles"]);
         assert_eq!(acme.post_logout_redirect_uri.as_deref(), Some("/goodbye"));
         assert_eq!(acme.user_info, None);
         let okta = &config.providers["okta"];
         assert_eq!(okta.user_info, Some(false));
         assert_eq!(okta.jwt_algorithm, ["RS256", "ES256"]);
         assert_eq!(okta.issuer, None);
+        assert_eq!(okta.all_scopes(), ["openid", "email", "profile"]);
     }
 
     #[test]

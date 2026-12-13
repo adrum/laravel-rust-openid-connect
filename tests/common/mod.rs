@@ -26,7 +26,7 @@ pub fn configure() -> ApplicationBuilder {
             ("APP_URL", "https://app.example.test"),
             ("OIDC_PROVIDERS", "acme"),
             ("ACME_BASE_URL", ISSUER),
-            ("ACME_SCOPES", "roles"),
+            ("ACME_SCOPES", "email profile roles"),
             ("ACME_CLIENT_ID", CLIENT_ID),
             ("ACME_CLIENT_SECRET", "secret"),
         ])

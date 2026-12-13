@@ -39,7 +39,7 @@ ACME_CLIENT_SECRET=
 
 # Optional
 ACME_ISSUER=                           # the `iss` tokens must name, instead of the discovery document's
-ACME_SCOPES=roles                      # added to openid, email, and profile
+ACME_SCOPES="openid email roles"       # replaces openid email profile; openid is always sent
 ACME_USER_INFO=true                    # merge the user info endpoint's claims
 ACME_JWT_ALGORITHM=RS256,ES256         # pin the signing algorithms
 ACME_JWT_PUBLIC_KEY=                   # a PEM key or certificate to use instead of the JWKS
