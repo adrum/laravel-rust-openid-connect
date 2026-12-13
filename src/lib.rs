@@ -41,7 +41,10 @@ mod providers;
 pub use config::{OpenIdConnectConfig, ProviderConfig, TokenAuthMethod};
 pub use discovery::{Issuer, Issuers, Metadata, issuer};
 pub use login::{Connection, User, connection, redirect, user};
-pub use logout::{BackchannelLogout, PendingLogout, backchannel, logout, validate_logout_state};
+pub use logout::{
+    BackchannelLogout, InvalidLogoutToken, PendingLogout, backchannel, logout, validate_logout_state,
+    verify_logout_token,
+};
 pub use provider::OpenIdConnect;
 pub use providers::{
     Auth0, DefaultIssuerValidator, Entra, EntraIssuerValidator, Generic, Google, IdentityProvider, IssuerValidator,

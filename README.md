@@ -267,6 +267,8 @@ pub async fn end_sessions(logout: Event<BackchannelLogout>) -> laravel::Result<(
 }
 ```
 
+To receive logout tokens at an endpoint of your own, `verify_logout_token("acme", &token)` runs the same checks and returns the token's claims, or why it refused it; answer the provider with a `400` then.
+
 The replay check stores each token's `jti` in the cache until the token expires, plus the clock skew and a minute, so use a shared store such as Redis or the database when you run more than one process. `{PROVIDER}_LOGOUT_TOKEN_REPLAY_TTL` sets how many seconds instead, and `0` turns the check off for apps that handle replays themselves.
 
 ## Limitations

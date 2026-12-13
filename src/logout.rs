@@ -205,8 +205,12 @@ pub async fn backchannel(Params(provider): Params<Provider>, request: Request) -
     };
 
     let event = match verify(&provider, &token).await {
-        Ok(event) => event,
-        Err(problem) => {
+        Ok(claims) => BackchannelLogout {
+            provider: provider.clone(),
+            subject: string(&claims, "sub"),
+            session: string(&claims, "sid"),
+        },
+        Err(InvalidLogoutToken(problem)) => {
             tracing::warn!("refused a back-channel logout from {provider}: the logout token {problem}");
             return Ok(refuse(&format!("The logout token {problem}.")));
         }
@@ -219,8 +223,40 @@ pub async fn backchannel(Params(provider): Params<Provider>, request: Request) -
     Ok((StatusCode::OK, [("cache-control", "no-store")]).into_response())
 }
 
-/// Checks a logout token as Back-Channel Logout 2.6 requires, and returns the logout it asks for.
-async fn verify(provider: &Provider, token: &str) -> Result<BackchannelLogout, String> {
+/// Why a logout token was refused, such as `has an invalid signature`. It reads after "The logout
+/// token".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidLogoutToken(pub String);
+
+impl std::fmt::Display for InvalidLogoutToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the logout token {}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidLogoutToken {}
+
+/// Checks a back-channel logout token as Back-Channel Logout 2.6 requires, and returns its claims,
+/// for an application that receives logout tokens at an endpoint of its own. The package's
+/// `POST /auth/{provider}/backchannel-logout` route uses it too.
+///
+/// The token's signature is always verified, even with `{PROVIDER}_VERIFY_JWT=false`, since it
+/// arrives unsolicited at an endpoint anyone can reach. Then its `iss`, `aud`, `iat`, `exp`, the
+/// back-channel logout event, a `sub` or `sid`, and no `nonce`. Its `jti` is remembered, so a
+/// replayed token is refused.
+///
+/// # Errors
+///
+/// Fails with why the token was refused. Answer the provider with a `400`.
+pub async fn verify_logout_token(provider: impl Into<Provider>, token: &str) -> Result<Value, InvalidLogoutToken> {
+    verify(&provider.into(), token).await
+}
+
+async fn verify(provider: &Provider, token: &str) -> Result<Value, InvalidLogoutToken> {
+    verify_claims(provider, token).await.map_err(InvalidLogoutToken)
+}
+
+async fn verify_claims(provider: &Provider, token: &str) -> Result<Value, String> {
     let issuer = issuer(provider.clone())
         .await
         .map_err(|_| "is for an unknown provider".to_owned())?;
@@ -261,9 +297,7 @@ async fn verify(provider: &Provider, token: &str) -> Result<BackchannelLogout, S
     if claims.get("nonce").is_some() {
         return Err("has a nonce".into());
     }
-    let subject = string(claims, "sub");
-    let session = string(claims, "sid");
-    if subject.is_none() && session.is_none() {
+    if string(claims, "sub").is_none() && string(claims, "sid").is_none() {
         return Err("names neither a user nor a session".into());
     }
     let jti = string(claims, "jti").ok_or("has no `jti`")?;
@@ -281,11 +315,7 @@ async fn verify(provider: &Provider, token: &str) -> Result<BackchannelLogout, S
         }
     }
 
-    Ok(BackchannelLogout {
-        provider: provider.clone(),
-        subject,
-        session,
-    })
+    Ok(jws.claims)
 }
 
 /// How many seconds a logout token's `jti` is remembered: as configured, where `0` turns the replay

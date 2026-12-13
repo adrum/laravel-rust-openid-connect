@@ -220,3 +220,19 @@ async fn the_replay_check_can_be_left_to_the_app(app: Application) {
 
     events.assert_dispatched_times::<BackchannelLogout>(2);
 }
+
+#[laravel::test(app = common::create)]
+async fn an_app_can_verify_logout_tokens_at_its_own_endpoint() {
+    let _provider = provider(id_token_claims(), json!({}));
+    let token = signed_jwt(&logout_claims());
+
+    let claims = laravel_openid_connect::verify_logout_token("acme", &token)
+        .await
+        .unwrap();
+    assert_eq!(claims["sid"], "op-session-1");
+
+    let replayed = laravel_openid_connect::verify_logout_token("acme", &token)
+        .await
+        .unwrap_err();
+    assert_eq!(replayed.to_string(), "the logout token was already used");
+}
