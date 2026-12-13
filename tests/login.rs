@@ -442,3 +442,71 @@ async fn a_login_without_an_email_fails_when_one_is_required(app: Application) {
 
     assert!(message.contains("no email"), "{message}");
 }
+
+#[laravel::test(app = common::create)]
+async fn a_stateless_login_skips_the_state_and_nonce_but_keeps_pkce(app: Application) {
+    let provider = FakeProvider::new();
+
+    let (query, _) = provider.authorize_at(&app, "stateless").await;
+    assert!(!query.contains_key("state") && !query.contains_key("nonce"));
+    assert!(query.contains_key("code_challenge"));
+
+    provider.log_in_at(&app, "stateless").await.assert_ok();
+    // PKCE's verifier is still in the session, so a callback without it fails...
+    app.get("/stateless/acme/callback?code=the-code")
+        .await
+        .assert_status(403);
+}
+
+#[laravel::test(app = common::create)]
+async fn a_login_without_a_session_needs_to_be_stateless_and_without_pkce(app: Application) {
+    let provider = FakeProvider::new();
+
+    let (query, _) = provider.authorize_at(&app, "bare").await;
+    assert!(!query.contains_key("code_challenge") && !query.contains_key("state"));
+
+    let response = provider.log_in_at(&app, "bare").await;
+    response.assert_ok();
+    assert_eq!(response.json()["id"], "42");
+    provider.http.assert_sent(|request| {
+        request.url().ends_with("/oauth/token") && request.data().get("code_verifier").is_none()
+    });
+}
+
+fn without_nonce() -> Application {
+    common::configure().with_envs([("ACME_USE_NONCE", "false")]).create()
+}
+
+#[laravel::test(app = without_nonce)]
+async fn the_nonce_can_be_turned_off(app: Application) {
+    let provider = FakeProvider::new();
+
+    let (query, _) = provider.authorize(&app).await;
+    assert!(!query.contains_key("nonce"));
+    assert!(query.contains_key("state"));
+    provider.change(|idp| idp.claims["nonce"] = json!("anything"));
+
+    provider.log_in(&app).await.assert_ok();
+}
+
+fn without_jwt_verification() -> Application {
+    common::configure().with_envs([("ACME_VERIFY_JWT", "false")]).create()
+}
+
+#[laravel::test(app = without_jwt_verification)]
+async fn without_jwt_verification_the_signature_is_skipped_but_the_claims_are_checked(app: Application) {
+    let provider = FakeProvider::new();
+    provider.change(|idp| idp.header = json!({ "alg": "RS256", "kid": "unknown" }));
+
+    provider.log_in(&app).await.assert_ok();
+    provider
+        .http
+        .assert_not_sent(|request| request.url().ends_with("/jwks"));
+
+    let message = refused(&app, |idp| {
+        idp.header = json!({ "alg": "RS256", "kid": "unknown" });
+        idp.claims["aud"] = json!("someone-else");
+    })
+    .await;
+    assert!(message.contains("meant for this application"), "{message}");
+}

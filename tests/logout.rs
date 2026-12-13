@@ -182,3 +182,19 @@ async fn invalid_logout_tokens_are_refused(app: Application) {
     app.post("/auth/acme/backchannel-logout").await.assert_status(400);
     events.assert_not_dispatched::<BackchannelLogout>();
 }
+
+fn without_jwt_verification() -> Application {
+    common::configure().with_envs([("ACME_VERIFY_JWT", "false")]).create()
+}
+
+#[laravel::test(app = without_jwt_verification)]
+async fn logout_tokens_are_verified_even_without_jwt_verification(app: Application) {
+    let _provider = provider(id_token_claims(), json!({}));
+    let mut tampered = signed_jwt(&logout_claims());
+    tampered.replace_range(tampered.len() - 4.., "AAAA");
+
+    app.post("/auth/acme/backchannel-logout")
+        .form([("logout_token", tampered)])
+        .await
+        .assert_status(400);
+}

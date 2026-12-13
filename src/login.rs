@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::discovery::{Issuer, Metadata, issuer};
 use crate::driver::now;
-use crate::jwt::{self, ClaimsCheck};
+use crate::jwt::{self, ClaimsCheck, Jws};
 
 /// The parameters the login sets on the authorization URL itself.
 const RESERVED: [&str; 8] = [
@@ -71,6 +71,9 @@ pub fn connection(provider: impl Into<Provider>) -> Connection {
         provider: provider.into(),
         scopes: Vec::new(),
         parameters: Vec::new(),
+        stateless: false,
+        pkce: true,
+        nonce: true,
     }
 }
 
@@ -100,6 +103,9 @@ pub struct Connection {
     provider: Provider,
     scopes: Vec<String>,
     parameters: Vec<(String, String)>,
+    stateless: bool,
+    pkce: bool,
+    nonce: bool,
 }
 
 impl Connection {
@@ -128,6 +134,32 @@ impl Connection {
         self
     }
 
+    /// Skips the `state` check and the `nonce`, for a login without a session to keep them in. The
+    /// code flow stays safe, since PKCE binds the code to this client and the code is exchanged
+    /// over the back channel; OpenID Connect Core 3.1.2.1 only requires a `nonce` for the implicit
+    /// and hybrid flows. PKCE still keeps its verifier in the session, so without one, add
+    /// [`without_pkce`](Self::without_pkce) too. Call it on both the redirect and the callback.
+    pub fn stateless(mut self) -> Self {
+        self.stateless = true;
+        self
+    }
+
+    /// Sends no PKCE challenge, for a login without a session to keep the verifier in.
+    pub fn without_pkce(mut self) -> Self {
+        self.pkce = false;
+        self
+    }
+
+    /// Sends and checks no `nonce`, as `{PROVIDER}_USE_NONCE=false` does for every login.
+    pub fn without_nonce(mut self) -> Self {
+        self.nonce = false;
+        self
+    }
+
+    fn uses_nonce(&self, issuer: &Issuer) -> bool {
+        !self.stateless && self.nonce && issuer.settings().use_nonce.unwrap_or(true)
+    }
+
     /// Sends the user to the provider's authorization endpoint to log in, keeping the login's
     /// `state`, PKCE verifier, and `nonce` in the session for [`user`](Self::user). An Inertia visit
     /// gets a `409` with `X-Inertia-Location`, so the browser leaves with a full page load.
@@ -136,21 +168,29 @@ impl Connection {
     ///
     /// Fails with a `404` when no OpenID Connect provider is registered under the name or its
     /// client isn't configured, a `502` when the provider can't be discovered, and a `500` when
-    /// the request has no session. Only routes in the `web` group start one.
+    /// the request has no session, unless the login is [`stateless`](Self::stateless) and
+    /// [`without_pkce`](Self::without_pkce). Only routes in the `web` group start one.
     pub async fn redirect(&self, request: &Request) -> laravel::Result<Redirect> {
         let issuer = issuer(self.provider.clone()).await?;
         let client = configured(&issuer)?;
         let metadata = issuer.ensure().await?;
-        let session = request.session()?;
 
         let login = PendingLogin {
-            state: laravel::str::random(40),
-            verifier: laravel::str::random(64),
-            nonce: laravel::str::random(40),
-            callback_url: callback_url(&self.provider, client),
+            state: (!self.stateless).then(|| laravel::str::random(40)),
+            verifier: self.pkce.then(|| laravel::str::random(64)),
+            nonce: self.uses_nonce(&issuer).then(|| laravel::str::random(40)),
         };
         let url = self.authorize_url(&issuer, &metadata, client, &login)?;
-        session.put(&pending_key(&self.provider), &login);
+        if login.state.is_some() || login.verifier.is_some() || login.nonce.is_some() {
+            // Without a session, this fails with a `500`, since a login can't work from here...
+            let session = request.session().inspect_err(|_| {
+                tracing::error!(
+                    "the OpenID Connect login keeps its state, PKCE verifier, and nonce in the session: use it in \
+                     routes of the `web` group, or call `stateless()` and `without_pkce()`"
+                );
+            })?;
+            session.put(&pending_key(&self.provider), &login);
+        }
 
         Ok(crate::leave_for(request, url))
     }
@@ -168,22 +208,31 @@ impl Connection {
                 scopes.push(scope.clone());
             }
         }
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(login.verifier.as_bytes()));
-
         // The endpoint may carry a query of its own, such as `?realm=prod`, which the login's
         // parameters join...
         let mut url = Url::parse(&metadata.authorization_endpoint)
             .map_err(|error| issuer.error(format!("the authorization endpoint is invalid: {error}")))?;
-        url.query_pairs_mut()
-            .append_pair("client_id", &client.client_id)
-            .append_pair("redirect_uri", &login.callback_url)
-            .append_pair("response_type", "code")
-            .append_pair("scope", &scopes.join(" "))
-            .append_pair("state", &login.state)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("nonce", &login.nonce)
-            .extend_pairs(&self.parameters);
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("client_id", &client.client_id)
+                .append_pair("redirect_uri", &callback_url(&self.provider, client))
+                .append_pair("response_type", "code")
+                .append_pair("scope", &scopes.join(" "));
+            if let Some(state) = &login.state {
+                query.append_pair("state", state);
+            }
+            if let Some(verifier) = &login.verifier {
+                let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                query
+                    .append_pair("code_challenge", &challenge)
+                    .append_pair("code_challenge_method", "S256");
+            }
+            if let Some(nonce) = &login.nonce {
+                query.append_pair("nonce", nonce);
+            }
+            query.extend_pairs(&self.parameters);
+        }
 
         Ok(url.into())
     }
@@ -210,11 +259,15 @@ impl Connection {
             .map_err(|_| social::Error::UnknownProvider(self.provider.clone()))?;
         let client = configured(&issuer)?;
         let metadata = issuer.ensure().await?;
-        let session = request
-            .session()
-            .map_err(|_| issuer.error("the login needs a session: use it in routes of the `web` group"))?;
+        let session = request.session().ok();
+        if session.is_none() && (!self.stateless || self.pkce) {
+            return Err(issuer.error(
+                "the login needs a session: use it in routes of the `web` group, or call `stateless()` and \
+                 `without_pkce()`",
+            ));
+        }
 
-        let pending: Option<PendingLogin> = session.pull(&pending_key(&self.provider));
+        let pending: Option<PendingLogin> = session.and_then(|session| session.pull(&pending_key(&self.provider)));
         let query = crate::query(request);
         if let Some(error) = query.get("error") {
             if error == "access_denied" {
@@ -226,19 +279,32 @@ impl Connection {
                 .unwrap_or_default();
             return Err(issuer.error(format!("returned `{error}` to the callback{description}")));
         }
-        let login = pending
-            .filter(|login| {
+        let login = pending.unwrap_or_default();
+        if !self.stateless {
+            let matches = |expected: &String| {
                 query
                     .get("state")
-                    .is_some_and(|state| bool::from(state.as_bytes().ct_eq(login.state.as_bytes())))
-            })
-            .ok_or(social::Error::InvalidState)?;
+                    .is_some_and(|state| bool::from(state.as_bytes().ct_eq(expected.as_bytes())))
+            };
+            if !login.state.as_ref().is_some_and(matches) {
+                return Err(social::Error::InvalidState);
+            }
+        }
+        if self.pkce && login.verifier.is_none() {
+            return Err(social::Error::InvalidState);
+        }
         let code = query.get("code").ok_or(social::Error::InvalidState)?;
 
-        let response = exchange(&issuer, &metadata, client, &login, code).await?;
+        let callback_url = callback_url(&self.provider, client);
+        let response = exchange(&issuer, &metadata, client, &login, &callback_url, code).await?;
         let id_token = response.id_token.clone().unwrap_or_default();
         let access_token = response.access_token.clone().unwrap_or_default();
-        let claims = verify_id_token(&issuer, &metadata, client, &id_token, &access_token, &login)
+        let nonce = if self.uses_nonce(&issuer) {
+            Some(login.nonce.as_deref().unwrap_or_default())
+        } else {
+            None
+        };
+        let claims = verify_id_token(&issuer, &metadata, client, &id_token, &access_token, nonce)
             .await
             .map_err(|problem| issuer.error(format!("the ID token {problem}")))?;
 
@@ -263,27 +329,29 @@ impl Connection {
             .kind()
             .map_user(&mut user)
             .map_err(|problem| issuer.error(format!("the ID token {problem}")))?;
-        session.put(
-            LOGIN_KEY,
-            SessionLogin {
-                provider: user.provider.clone(),
-                subject: user.id.clone(),
-                sid: user.sid.clone(),
-                id_token: user.id_token.clone(),
-            },
-        );
+        if let Ok(session) = request.session() {
+            session.put(
+                LOGIN_KEY,
+                SessionLogin {
+                    provider: user.provider.clone(),
+                    subject: user.id.clone(),
+                    sid: user.sid.clone(),
+                    id_token: user.id_token.clone(),
+                },
+            );
+        }
 
         Ok(user)
     }
 }
 
-/// A login waiting for its callback, kept in the session.
-#[derive(Serialize, Deserialize)]
+/// A login waiting for its callback, kept in the session: its `state`, PKCE verifier, and `nonce`,
+/// each unless the login opted out.
+#[derive(Default, Serialize, Deserialize)]
 struct PendingLogin {
-    state: String,
-    verifier: String,
-    nonce: String,
-    callback_url: String,
+    state: Option<String>,
+    verifier: Option<String>,
+    nonce: Option<String>,
 }
 
 fn pending_key(provider: &Provider) -> String {
@@ -367,14 +435,17 @@ async fn exchange(
     metadata: &Metadata,
     client: &Credentials,
     login: &PendingLogin,
+    callback_url: &str,
     code: &str,
 ) -> Result<TokenResponse, social::Error> {
-    let form = vec![
+    let mut form = vec![
         ("grant_type", "authorization_code".to_owned()),
         ("code", code.to_owned()),
-        ("redirect_uri", login.callback_url.clone()),
-        ("code_verifier", login.verifier.clone()),
+        ("redirect_uri", callback_url.to_owned()),
     ];
+    if let Some(verifier) = &login.verifier {
+        form.push(("code_verifier", verifier.clone()));
+    }
     let body = token_request(
         issuer,
         metadata,
@@ -488,21 +559,30 @@ fn basic_auth(client: &Credentials) -> String {
     format!("Basic {}", STANDARD.encode(pair))
 }
 
-/// Checks the ID token as OpenID Connect Core 3.1.3.7 requires, and returns its claims.
+/// Checks the ID token as OpenID Connect Core 3.1.3.7 requires, and returns its claims. With
+/// `{PROVIDER}_VERIFY_JWT=false`, the signature isn't checked, leaning on Core 3.1.3.7's step 6:
+/// the token answers this client's own request over TLS, bound to the login by PKCE and the
+/// `nonce`. Every claim is still checked.
 async fn verify_id_token(
     issuer: &Issuer,
     metadata: &Metadata,
     client: &Credentials,
     id_token: &str,
     access_token: &str,
-    login: &PendingLogin,
+    expected_nonce: Option<&str>,
 ) -> Result<Value, String> {
-    let jws = issuer.verify(id_token).await?;
+    let jws = if issuer.settings().verify_jwt.unwrap_or(true) {
+        issuer.verify(id_token).await?
+    } else {
+        Jws::decode(id_token)?
+    };
     let claims = jws.claims;
 
-    let nonce = claims.get("nonce").and_then(Value::as_str).unwrap_or_default();
-    if nonce.is_empty() || !bool::from(nonce.as_bytes().ct_eq(login.nonce.as_bytes())) {
-        return Err("has another nonce than the login's".into());
+    if let Some(expected) = expected_nonce {
+        let nonce = claims.get("nonce").and_then(Value::as_str).unwrap_or_default();
+        if nonce.is_empty() || !bool::from(nonce.as_bytes().ct_eq(expected.as_bytes())) {
+            return Err("has another nonce than the login's".into());
+        }
     }
     ClaimsCheck {
         issuer: issuer.expected_issuer(metadata),

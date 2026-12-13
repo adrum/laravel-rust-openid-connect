@@ -41,6 +41,13 @@ pub fn configure() -> ApplicationBuilder {
                 route.get("/oidc/{provider}/callback", oidc_callback);
                 route.post("/logout", logout);
                 route.get("/goodbye", goodbye);
+                route.get("/stateless/{provider}/redirect", stateless_redirect);
+                route.get("/stateless/{provider}/callback", stateless_callback);
+            });
+            // Without the `web` group, there's no session...
+            routing.routes(|route| {
+                route.get("/bare/{provider}/redirect", bare_redirect);
+                route.get("/bare/{provider}/callback", bare_callback);
             });
         })
 }
@@ -96,6 +103,38 @@ async fn oidc_callback(Params(provider): Params<Provider>, request: Request) -> 
         "token_response": user.token_response,
         "raw": user.raw,
     })))
+}
+
+async fn stateless_redirect(Params(provider): Params<Provider>, request: Request) -> laravel::Result<Redirect> {
+    laravel_openid_connect::connection(provider)
+        .stateless()
+        .redirect(&request)
+        .await
+}
+
+async fn stateless_callback(Params(provider): Params<Provider>, request: Request) -> laravel::Result<Json<Value>> {
+    let user = laravel_openid_connect::connection(provider)
+        .stateless()
+        .user(&request)
+        .await?;
+    Ok(Json(json!({ "id": user.id })))
+}
+
+async fn bare_redirect(Params(provider): Params<Provider>, request: Request) -> laravel::Result<Redirect> {
+    laravel_openid_connect::connection(provider)
+        .stateless()
+        .without_pkce()
+        .redirect(&request)
+        .await
+}
+
+async fn bare_callback(Params(provider): Params<Provider>, request: Request) -> laravel::Result<Json<Value>> {
+    let user = laravel_openid_connect::connection(provider)
+        .stateless()
+        .without_pkce()
+        .user(&request)
+        .await?;
+    Ok(Json(json!({ "id": user.id })))
 }
 
 async fn logout(request: Request) -> laravel::Result<Redirect> {
@@ -305,7 +344,16 @@ impl FakeProvider {
 
     /// Starts a login through the package's routes and returns the authorization URL's query.
     pub async fn authorize(&self, app: &Application) -> (HashMap<String, String>, laravel::testing::TestResponse) {
-        let redirect = app.get("/oidc/acme/redirect").await;
+        self.authorize_at(app, "oidc").await
+    }
+
+    /// Starts a login through the routes under `prefix`.
+    pub async fn authorize_at(
+        &self,
+        app: &Application,
+        prefix: &str,
+    ) -> (HashMap<String, String>, laravel::testing::TestResponse) {
+        let redirect = app.get(format!("/{prefix}/acme/redirect")).await;
         let location = Url::parse(redirect.header("location").expect("a redirect to the provider")).unwrap();
         let query: HashMap<String, String> = location.query_pairs().into_owned().collect();
 
@@ -318,10 +366,15 @@ impl FakeProvider {
 
     /// Logs in through the package's routes: the redirect, then the callback with a code.
     pub async fn log_in(&self, app: &Application) -> laravel::testing::TestResponse {
-        let (query, redirect) = self.authorize(app).await;
+        self.log_in_at(app, "oidc").await
+    }
+
+    /// Logs in through the routes under `prefix`.
+    pub async fn log_in_at(&self, app: &Application, prefix: &str) -> laravel::testing::TestResponse {
+        let (query, redirect) = self.authorize_at(app, prefix).await;
         let state = query.get("state").cloned().unwrap_or_default();
 
-        app.get(format!("/oidc/acme/callback?code=the-code&state={state}"))
+        app.get(format!("/{prefix}/acme/callback?code=the-code&state={state}"))
             .with_cookies_from(&redirect)
             .await
     }

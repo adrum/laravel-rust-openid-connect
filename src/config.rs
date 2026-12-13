@@ -94,6 +94,13 @@ pub struct ProviderConfig {
     /// A PEM public key or certificate that verifies the provider's tokens instead of the keys at
     /// its `jwks_uri`. Read from `{PROVIDER}_JWT_PUBLIC_KEY`, where `\n` may stand for line breaks.
     pub jwt_public_key: Option<String>,
+    /// Whether ID tokens' signatures are checked, on unless set to `false`, for the rare provider
+    /// that can't serve keys. Their claims are checked either way, and back-channel logout tokens
+    /// are always verified. Read from `{PROVIDER}_VERIFY_JWT`.
+    pub verify_jwt: Option<bool>,
+    /// Whether logins send and check a `nonce`, on unless set to `false`. Read from
+    /// `{PROVIDER}_USE_NONCE`.
+    pub use_nonce: Option<bool>,
     /// How the client authenticates at the token endpoint. When `None`, `client_secret_basic` if
     /// the provider advertises it, and otherwise `client_secret_post`. Read from
     /// `{PROVIDER}_TOKEN_AUTH_METHOD`.
@@ -160,6 +167,8 @@ impl ProviderConfig {
             scopes: list(self.scopes, defaults.scopes),
             jwt_algorithm: list(self.jwt_algorithm, defaults.jwt_algorithm),
             jwt_public_key: self.jwt_public_key.or(defaults.jwt_public_key),
+            verify_jwt: self.verify_jwt.or(defaults.verify_jwt),
+            use_nonce: self.use_nonce.or(defaults.use_nonce),
             token_auth_method: self.token_auth_method.or(defaults.token_auth_method),
             email_claims: list(self.email_claims, defaults.email_claims),
             require_email: self.require_email.or(defaults.require_email),
@@ -253,6 +262,8 @@ impl ProviderConfig {
             scopes: list("SCOPES"),
             jwt_algorithm: list("JWT_ALGORITHM"),
             jwt_public_key: string("JWT_PUBLIC_KEY"),
+            verify_jwt: env.get(&format!("{prefix}_VERIFY_JWT")),
+            use_nonce: env.get(&format!("{prefix}_USE_NONCE")),
             token_auth_method: string("TOKEN_AUTH_METHOD").and_then(|method| {
                 let parsed = TokenAuthMethod::parse(&method);
                 if parsed.is_none() {
@@ -302,6 +313,8 @@ mod tests {
             ("OKTA_USER_INFO", "false"),
             ("OKTA_JWT_ALGORITHM", "RS256, ES256"),
             ("OKTA_TOKEN_AUTH_METHOD", "client_secret_post"),
+            ("OKTA_VERIFY_JWT", "false"),
+            ("OKTA_USE_NONCE", "false"),
             ("ACME_ID_TOKEN_AUTH_METHOD", "private_key_jwt"),
         ]));
 
@@ -318,6 +331,8 @@ mod tests {
         assert_eq!(okta.jwt_algorithm, ["RS256", "ES256"]);
         assert_eq!(okta.issuer, None);
         assert_eq!(okta.token_auth_method, Some(TokenAuthMethod::ClientSecretPost));
+        assert_eq!((okta.verify_jwt, okta.use_nonce), (Some(false), Some(false)));
+        assert_eq!((acme.verify_jwt, acme.use_nonce), (None, None));
         assert_eq!(acme.token_auth_method, None);
         assert_eq!(okta.all_scopes(&providers::Generic), ["openid", "email", "profile"]);
     }

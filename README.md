@@ -174,6 +174,24 @@ laravel_openid_connect::connection("acme")
 
 A token's `alg` must be one the provider advertises in `id_token_signing_alg_values_supported`, or RS256 when it advertises none, unless `{PROVIDER}_JWT_ALGORITHM` pins them. The header only picks among those, and `none` and HMAC are never accepted, even when named. RSA keys must have at least 2048 bits. For a provider that publishes no JWKS, `{PROVIDER}_JWT_PUBLIC_KEY` holds a PEM public key (RSA, EC, or Ed25519) or certificate, with `\n` standing in for line breaks if you like.
 
+### Opting out
+
+Like the reference, every check is on by default, and each can be turned off for a provider or a deployment that can't support it:
+
+- `{PROVIDER}_VERIFY_JWT=false` skips ID tokens' signatures, for the rare provider that can't serve keys. It leans on OpenID Connect Core 3.1.3.7's step 6: the token answers this client's own request over TLS, bound to the login by PKCE and the `nonce`. Every claim is still checked, and back-channel logout tokens, which arrive unsolicited, are always verified.
+- `{PROVIDER}_USE_NONCE=false`, or `.without_nonce()`, sends and checks no `nonce`.
+- `.stateless()` skips the `state` check and the `nonce`, which is safe for the code flow, since PKCE binds the code to this client. PKCE still keeps its verifier in the session, so with no session at all, add `.without_pkce()`:
+
+```rust
+laravel_openid_connect::connection("acme")
+    .stateless()
+    .without_pkce()
+    .redirect(&request)
+    .await
+```
+
+Call the same methods on the callback's `connection(..).user(&request)`.
+
 A failed login returns social login's errors: `Denied` (`403`) when the user cancels, `InvalidState` (`403`) for a callback that doesn't match a pending login, and `Provider` (`502`) when the provider fails or anything it sent fails a check.
 
 ### Social login
