@@ -118,6 +118,7 @@ pub fn discovery() -> Value {
         "jwks_uri": format!("{ISSUER}/oauth/jwks"),
         "end_session_endpoint": format!("{ISSUER}/oauth/logout"),
         "backchannel_logout_supported": true,
+        "id_token_signing_alg_values_supported": ["RS256", "ES256"],
     })
 }
 

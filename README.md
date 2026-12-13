@@ -4,12 +4,12 @@ An OpenID Connect client for [Laravel for Rust](https://laravel.com/rust/docs). 
 
 - Discovery from `{issuer}/.well-known/openid-configuration`, refreshed hourly
 - The authorization code flow with `state`, PKCE (`S256`), and a `nonce`, kept in the session
-- ID tokens verified against the provider's JWKS, with keys fetched again when the provider rotates them
+- ID tokens verified against the provider's JWKS (RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA), with keys fetched again when the provider rotates them
 - ID token checks: `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `nonce`, `at_hash`, and `sub`
 - User info claims merged into the profile when their `sub` matches the ID token
 - Each provider also registered with [social login](https://laravel.com/rust/docs/social-login), for apps that only need sign-in
 - RP-initiated logout through the provider's end session endpoint
-- Back-channel logout with signed logout tokens (RS256, RS384, RS512, ES256), checked for replays
+- Back-channel logout with signed logout tokens, checked for replays
 
 ## Installation
 
@@ -40,6 +40,7 @@ ACME_CLIENT_SECRET=
 # Optional
 ACME_SCOPES=roles                      # added to openid, email, and profile
 ACME_USER_INFO=true                    # merge the user info endpoint's claims
+ACME_JWT_ALGORITHM=RS256,ES256         # pin the signing algorithms
 ACME_POST_LOGOUT_REDIRECT_URI=/        # where the provider sends users after logout
 ACME_REDIRECT_URI=/auth/acme/callback  # social login's callback, if it differs
 ```
@@ -80,7 +81,7 @@ pub async fn callback(Params(provider): Params<Provider>, request: Request) -> l
 }
 ```
 
-`user` checks the callback's `state`, exchanges the code with the PKCE verifier, and verifies the ID token: its signature against the provider's JWKS (RS256, RS384, RS512, or ES256, never `none` or HMAC), `iss`, `aud`, `azp`, `exp` (required), `nbf` and `iat`, the login's `nonce` (used once), `at_hash`, and `sub`. The token endpoint gets the client's credentials with `client_secret_basic` when the provider advertises it, and in the form otherwise. The user has:
+`user` checks the callback's `state`, exchanges the code with the PKCE verifier, and verifies the ID token: its signature against the provider's JWKS, `iss`, `aud`, `azp`, `exp` (required), `nbf` and `iat`, the login's `nonce` (used once), `at_hash`, and `sub`. The token endpoint gets the client's credentials with `client_secret_basic` when the provider advertises it, and in the form otherwise. The user has:
 
 - `id`: the user's `sub`
 - `email`, `email_verified`, and `verified_email()`, the address only when the provider sent `email_verified: true`
@@ -100,6 +101,8 @@ laravel_openid_connect::connection("acme")
     .redirect(&request)
     .await
 ```
+
+A token's `alg` must be one the provider advertises in `id_token_signing_alg_values_supported`, or RS256 when it advertises none, unless `{PROVIDER}_JWT_ALGORITHM` pins them. The header only picks among those, and `none` and HMAC are never accepted, even when named. RSA keys must have at least 2048 bits.
 
 A failed login returns social login's errors: `Denied` (`403`) when the user cancels, `InvalidState` (`403`) for a callback that doesn't match a pending login, and `Provider` (`502`) when the provider fails or anything it sent fails a check.
 

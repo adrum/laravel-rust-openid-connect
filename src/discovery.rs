@@ -173,8 +173,23 @@ impl Issuer {
     /// once a minute, since providers rotate their keys.
     pub(crate) async fn verify<'a>(&self, token: &'a str) -> Result<Jws<'a>, String> {
         let jws = Jws::decode(token)?;
-        if !jwt::ALGORITHMS.contains(&jws.header.alg.as_str()) {
-            return Err(format!("is signed with `{}`, which isn't accepted", jws.header.alg));
+        let alg = jws.header.alg.as_str();
+        if !jwt::ALGORITHMS.contains(&alg) {
+            return Err(format!("is signed with `{alg}`, which isn't accepted"));
+        }
+        let metadata = self
+            .ensure()
+            .await
+            .map_err(|error| format!("couldn't be checked: {error}"))?;
+        let allowed = jwt::allowed_algorithms(
+            &self.settings.jwt_algorithm,
+            &metadata.id_token_signing_alg_values_supported,
+        );
+        if !allowed.iter().any(|allowed| allowed == alg) {
+            return Err(format!(
+                "is signed with `{alg}`, not one of the allowed {}",
+                allowed.join(", ")
+            ));
         }
 
         let cached = self.keys.read().expect("keys lock").clone();

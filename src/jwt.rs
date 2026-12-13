@@ -9,9 +9,39 @@ use serde_json::Value;
 /// How far a provider's clock may drift from ours, in seconds.
 pub(crate) const LEEWAY: i64 = 60;
 
-/// The algorithms a signature may use. `none` and the HMAC algorithms are never accepted: the
-/// first proves nothing, and the second would make the client secret a signing key.
-pub(crate) const ALGORITHMS: [&str; 4] = ["RS256", "RS384", "RS512", "ES256"];
+/// The algorithms a signature may use, whatever a provider advertises or the application allows.
+/// `none` and the HMAC algorithms are never accepted: the first proves nothing, and the second
+/// would make a public key, or the client secret, a key anyone holding it could sign with.
+pub(crate) const ALGORITHMS: [&str; 10] = [
+    "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA",
+];
+
+/// The algorithm a token's signature is checked with when neither the application nor the
+/// provider names any (OpenID Connect Discovery 3).
+pub(crate) const DEFAULT_ALGORITHM: &str = "RS256";
+
+/// The smallest RSA modulus a signing key may have, in bits.
+const MIN_RSA_BITS: usize = 2048;
+
+/// The algorithms a token may be signed with: those the application allows, else those the
+/// provider advertises, else RS256. `none` and HMAC never count, even when named. The token's own
+/// `alg` header is only checked against this list, never trusted to pick the algorithm
+/// (RFC 8725 2.1).
+pub(crate) fn allowed_algorithms(configured: &[String], advertised: &[String]) -> Vec<String> {
+    let named = if configured.is_empty() { advertised } else { configured };
+    let allowed: Vec<String> = named
+        .iter()
+        .map(|alg| alg.trim())
+        .filter(|alg| ALGORITHMS.contains(alg))
+        .map(str::to_owned)
+        .collect();
+
+    if allowed.is_empty() {
+        vec![DEFAULT_ALGORITHM.to_owned()]
+    } else {
+        allowed
+    }
+}
 
 /// A signed JWT, decoded but not yet verified.
 #[derive(Debug)]
@@ -54,11 +84,24 @@ impl<'a> Jws<'a> {
     /// Checks the signature with `key`.
     pub(crate) fn verify(&self, key: &Jwk) -> Result<(), String> {
         let message = self.signing_input.as_bytes();
+        if !key.fits(&self.header.alg) {
+            return Err(format!(
+                "is signed with `{}`, which its key can't verify",
+                self.header.alg
+            ));
+        }
+        let signature = &self.signature;
         let verified = match self.header.alg.as_str() {
-            "RS256" => verify_rsa::<sha2::Sha256>(key, message, &self.signature),
-            "RS384" => verify_rsa::<sha2::Sha384>(key, message, &self.signature),
-            "RS512" => verify_rsa::<sha2::Sha512>(key, message, &self.signature),
-            "ES256" => verify_p256(key, message, &self.signature),
+            "RS256" => verify_rsa::<sha2::Sha256>(key, message, signature, false),
+            "RS384" => verify_rsa::<sha2::Sha384>(key, message, signature, false),
+            "RS512" => verify_rsa::<sha2::Sha512>(key, message, signature, false),
+            "PS256" => verify_rsa::<sha2::Sha256>(key, message, signature, true),
+            "PS384" => verify_rsa::<sha2::Sha384>(key, message, signature, true),
+            "PS512" => verify_rsa::<sha2::Sha512>(key, message, signature, true),
+            "ES256" => verify_ec::<p256::ecdsa::VerifyingKey, p256::ecdsa::Signature>(key, message, signature),
+            "ES384" => verify_ec::<p384::ecdsa::VerifyingKey, p384::ecdsa::Signature>(key, message, signature),
+            "ES512" => verify_ec::<p521::ecdsa::VerifyingKey, p521::ecdsa::Signature>(key, message, signature),
+            "EdDSA" => verify_ed25519(key, message, signature),
             alg => return Err(format!("is signed with `{alg}`, which isn't accepted")),
         };
 
@@ -97,7 +140,7 @@ impl JwkSet {
     }
 }
 
-/// A public JSON Web Key, RSA or P-256.
+/// A public JSON Web Key: RSA, EC (P-256, P-384, or P-521), or OKP (Ed25519).
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Jwk {
     pub kty: String,
@@ -105,6 +148,8 @@ pub(crate) struct Jwk {
     pub alg: Option<String>,
     #[serde(rename = "use")]
     pub usage: Option<String>,
+    #[serde(default)]
+    pub key_ops: Option<Vec<String>>,
     pub n: Option<String>,
     pub e: Option<String>,
     pub crv: Option<String>,
@@ -113,11 +158,28 @@ pub(crate) struct Jwk {
 }
 
 impl Jwk {
-    fn fits(&self, alg: &str) -> bool {
-        let kty = if alg.starts_with("RS") { "RSA" } else { "EC" };
+    /// Whether the key may verify a signature made with `alg`: its type and curve fit, and its own
+    /// `alg`, `use`, and `key_ops` allow it.
+    pub(crate) fn fits(&self, alg: &str) -> bool {
+        let (kty, crv) = match alg {
+            "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => ("RSA", None),
+            "ES256" => ("EC", Some("P-256")),
+            "ES384" => ("EC", Some("P-384")),
+            "ES512" => ("EC", Some("P-521")),
+            "EdDSA" => ("OKP", Some("Ed25519")),
+            _ => return false,
+        };
         self.kty == kty
-            && self.alg.as_deref().is_none_or(|own| own == alg)
+            && crv.is_none_or(|crv| self.crv.as_deref() == Some(crv))
+            && self
+                .alg
+                .as_deref()
+                .is_none_or(|own| own == alg || (alg == "EdDSA" && own == "Ed25519"))
             && self.usage.as_deref().is_none_or(|usage| usage == "sig")
+            && self
+                .key_ops
+                .as_ref()
+                .is_none_or(|ops| ops.iter().any(|op| op == "verify"))
     }
 
     fn part(&self, value: Option<&String>) -> Option<Vec<u8>> {
@@ -125,46 +187,96 @@ impl Jwk {
     }
 }
 
-fn verify_rsa<D>(key: &Jwk, message: &[u8], signature: &[u8]) -> bool
+fn verify_rsa<D>(key: &Jwk, message: &[u8], signature: &[u8], pss: bool) -> bool
 where
-    D: sha2::Digest + sha2::digest::const_oid::AssociatedOid,
+    D: sha2::Digest + sha2::digest::const_oid::AssociatedOid + sha2::digest::FixedOutputReset,
 {
     use rsa::BoxedUint;
-    use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::signature::Verifier;
 
     let (Some(n), Some(e)) = (key.part(key.n.as_ref()), key.part(key.e.as_ref())) else {
         return false;
     };
-    let Ok(public) = rsa::PublicKey::new(
-        BoxedUint::from_be_slice_vartime(&n),
-        BoxedUint::from_be_slice_vartime(&e),
-    ) else {
-        return false;
-    };
-    let Ok(signature) = Signature::try_from(signature) else {
-        return false;
-    };
-
-    VerifyingKey::<D>::new(public).verify(message, &signature).is_ok()
-}
-
-fn verify_p256(key: &Jwk, message: &[u8], signature: &[u8]) -> bool {
-    use p256::ecdsa::signature::Verifier;
-    use p256::ecdsa::{Signature, VerifyingKey};
-
-    if key.crv.as_deref() != Some("P-256") {
+    let n = BoxedUint::from_be_slice_vartime(&n);
+    if (n.bit_width() as usize) < MIN_RSA_BITS {
         return false;
     }
+    let Ok(public) = rsa::PublicKey::new(n, BoxedUint::from_be_slice_vartime(&e)) else {
+        return false;
+    };
+
+    if pss {
+        let Ok(signature) = rsa::pss::Signature::try_from(signature) else {
+            return false;
+        };
+        rsa::pss::VerifyingKey::<D>::new(public)
+            .verify(message, &signature)
+            .is_ok()
+    } else {
+        let Ok(signature) = rsa::pkcs1v15::Signature::try_from(signature) else {
+            return false;
+        };
+        rsa::pkcs1v15::VerifyingKey::<D>::new(public)
+            .verify(message, &signature)
+            .is_ok()
+    }
+}
+
+/// Checks an ECDSA signature, which JWS writes as R and S, each padded to the curve's size
+/// (RFC 7518 3.4), against an uncompressed point built from the key's `x` and `y`.
+fn verify_ec<K, S>(key: &Jwk, message: &[u8], signature: &[u8]) -> bool
+where
+    K: EcKey<S>,
+    S: for<'a> TryFrom<&'a [u8]>,
+{
     let (Some(x), Some(y)) = (key.part(key.x.as_ref()), key.part(key.y.as_ref())) else {
         return false;
     };
     let point = [&[0x04], x.as_slice(), y.as_slice()].concat();
-    let (Ok(public), Ok(signature)) = (VerifyingKey::from_sec1_bytes(&point), Signature::from_slice(signature)) else {
+    let (Some(public), Ok(signature)) = (K::from_point(&point), S::try_from(signature)) else {
         return false;
     };
 
-    public.verify(message, &signature).is_ok()
+    public.verifies(message, &signature)
+}
+
+/// The ECDSA verifying keys of the curves JWS uses.
+trait EcKey<S>: Sized {
+    fn from_point(point: &[u8]) -> Option<Self>;
+    fn verifies(&self, message: &[u8], signature: &S) -> bool;
+}
+
+macro_rules! ec_key {
+    ($curve:ident) => {
+        impl EcKey<$curve::ecdsa::Signature> for $curve::ecdsa::VerifyingKey {
+            fn from_point(point: &[u8]) -> Option<Self> {
+                Self::from_sec1_bytes(point).ok()
+            }
+
+            fn verifies(&self, message: &[u8], signature: &$curve::ecdsa::Signature) -> bool {
+                use $curve::ecdsa::signature::Verifier as _;
+                self.verify(message, signature).is_ok()
+            }
+        }
+    };
+}
+
+ec_key!(p256);
+ec_key!(p384);
+ec_key!(p521);
+
+fn verify_ed25519(key: &Jwk, message: &[u8], signature: &[u8]) -> bool {
+    let Some(Ok(x)) = key.part(key.x.as_ref()).map(<[u8; 32]>::try_from) else {
+        return false;
+    };
+    let (Ok(public), Ok(signature)) = (
+        ed25519_dalek::VerifyingKey::from_bytes(&x),
+        ed25519_dalek::Signature::from_slice(signature),
+    ) else {
+        return false;
+    };
+
+    public.verify_strict(message, &signature).is_ok()
 }
 
 /// The claims every token from the provider must carry: who issued it, who it's for, and when it's
@@ -332,6 +444,7 @@ mod tests {
             kid: kid.map(str::to_owned),
             alg: None,
             usage: None,
+            key_ops: None,
             n: None,
             e: None,
             crv: Some("P-256".into()),
@@ -349,5 +462,113 @@ mod tests {
         assert_eq!(two.candidates(None, "ES256").len(), 2);
         assert_eq!(two.candidates(Some("b"), "ES256")[0].kid.as_deref(), Some("b"));
         assert!(two.candidates(Some("c"), "ES256").is_empty());
+    }
+
+    /// An RSA key and tokens it signed with RS256 and PS256, made with OpenSSL.
+    const RSA_N: &str = "qPeDn_u59YbArM5oZXJMn2O_kY6X-k9ohg7s8IasEB6GtmGDPXymga4G3wY20K4NxboFk8BEXTKN-zTjWzqx87mEeqZ8d-jlaItPKbco1uf3XCJ6BhSVBEH3qca6oEMUWI5YOJ4TWMmGds61FT9QehpA9kaXsT7notyRNVOmJTzvW5kvVje_VKlJqgasX73ocK3JSnq9jTKfqhdU3Au0wahKfc_3qOwZd3Qf5OK1sKRGELRzQyr5wX2x3OsN7Q4_zmlORbx7xz2uuCmZJ_Sbell5I8oZPvY-4zWU2haWSq6FRH0JWf3Fb1LJmEfIljSbAc6CAzPREP8egfzSRuKJYw";
+    const RS256_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJzYS0xIn0.eyJzdWIiOiI0MiJ9.GKkXWEo2BZqZHYm7Jo9QrhaynEH3c_puoeT-o7Xh-AlAXqpNoxVfMyAlHN2kAAN0VyoGSplzNXQxeyvMHHSsrXWq_a8d7GsxzBK64oJDaWt-OGR76DRYPXZH1E6TTTrQtvac0jkPUaHurhM_wud-nO8hDBmhuRzyxE0rYbkMkp7kaKAuyDDgQ0ABhFXDVLtWGJ-xWCNY0UCtu7X7PYRolrHnxF7YE4wYq3jSSc7LC7MKgWs8mNB_F0vQg96R1SCx7E5QAmkqCOpSEHHD7euM53D4yD-O4Hjkj7tcbBzwK31-kyiLO_GsdwnBc5cFmo0A-pwWQy__47M6qKT8d5Ui4Q";
+    const PS256_TOKEN: &str = "eyJhbGciOiJQUzI1NiIsImtpZCI6InJzYS0xIn0.eyJzdWIiOiI0MiJ9.RisfcBjF5EphCyhzDx4MnkRJ4cmNCV1Q2IM7fExe_qFWQnK9MB0Na0lyWRIFirBBhUeDUQPdadgAsUDVLVx8W26Q4IJrVythKuZ3hGhj5-MSe8YVEPG9FLDPgU9_1kWwohz7xZYs2JTmACcPyR1G1RCzXChTJ0QvRkTeIAXSaUpcMOoYnvzLb5gSmPP4i3i3Qb4UJ36hao6Q5ENsMvAEjCI1CAfLojhifSAT8EYfihZ2-QC690C7JyoFa1-re4S7zoM7EI6Toa38djsBSOQATz4gFBDZ3ibeNpzHpFuAA3i8aNosmIf2cjLramrVpFB4GMvlKf3U0Kcrs6EgojCWWQ";
+
+    fn rsa_key() -> Jwk {
+        serde_json::from_value(json!({ "kty": "RSA", "kid": "rsa-1", "n": RSA_N, "e": "AQAB" })).unwrap()
+    }
+
+    #[test]
+    fn rsa_signatures_verify_with_pkcs1_and_pss() {
+        assert_eq!(Jws::decode(RS256_TOKEN).unwrap().verify(&rsa_key()), Ok(()));
+        assert_eq!(Jws::decode(PS256_TOKEN).unwrap().verify(&rsa_key()), Ok(()));
+
+        let mut forged = PS256_TOKEN.replace("eyJzdWIiOiI0MiJ9", "eyJzdWIiOiI0MyJ9");
+        assert!(Jws::decode(&forged).unwrap().verify(&rsa_key()).is_err());
+        forged = RS256_TOKEN.replacen("eyJhbGciOiJSUzI1NiIs", "eyJhbGciOiJQUzI1NiIs", 1);
+        assert!(Jws::decode(&forged).unwrap().verify(&rsa_key()).is_err());
+    }
+
+    fn sign(alg: &str, sign: impl Fn(&[u8]) -> Vec<u8>) -> String {
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(json!({ "alg": alg }).to_string()),
+            URL_SAFE_NO_PAD.encode(r#"{"sub":"42"}"#)
+        );
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(sign(input.as_bytes())))
+    }
+
+    fn ec_key(crv: &str, point: &[u8]) -> Jwk {
+        let size = (point.len() - 1) / 2;
+        serde_json::from_value(json!({
+            "kty": "EC",
+            "crv": crv,
+            "x": URL_SAFE_NO_PAD.encode(&point[1..=size]),
+            "y": URL_SAFE_NO_PAD.encode(&point[size + 1..]),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn ec_and_ed25519_signatures_verify() {
+        use p256::ecdsa::signature::Signer as _;
+
+        let p384 = p384::ecdsa::SigningKey::from_slice(&[3u8; 48]).unwrap();
+        let token = sign("ES384", |input| {
+            let signature: p384::ecdsa::Signature = p384.sign(input);
+            signature.to_bytes().to_vec()
+        });
+        let key = ec_key("P-384", p384.verifying_key().to_sec1_point(false).as_bytes());
+        assert_eq!(Jws::decode(&token).unwrap().verify(&key), Ok(()));
+        let mut on_another_curve = key.clone();
+        on_another_curve.crv = Some("P-256".into());
+        assert!(Jws::decode(&token).unwrap().verify(&on_another_curve).is_err());
+
+        let mut seed = [0u8; 66];
+        seed[65] = 5;
+        let p521 = p521::ecdsa::SigningKey::from_slice(&seed).unwrap();
+        let token = sign("ES512", |input| {
+            let signature: p521::ecdsa::Signature = p521.sign(input);
+            signature.to_bytes().to_vec()
+        });
+        let point = p521::ecdsa::VerifyingKey::from(&p521).to_sec1_point(false);
+        assert_eq!(
+            Jws::decode(&token).unwrap().verify(&ec_key("P-521", point.as_bytes())),
+            Ok(())
+        );
+
+        let ed25519 = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let token = sign("EdDSA", |input| {
+            ed25519_dalek::Signer::sign(&ed25519, input).to_bytes().to_vec()
+        });
+        let key: Jwk = serde_json::from_value(json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": URL_SAFE_NO_PAD.encode(ed25519.verifying_key().as_bytes()),
+        }))
+        .unwrap();
+        assert_eq!(Jws::decode(&token).unwrap().verify(&key), Ok(()));
+    }
+
+    #[test]
+    fn a_key_only_verifies_what_its_type_alg_use_and_ops_allow() {
+        let key = |extra: Value| {
+            let mut key = json!({ "kty": "RSA", "n": RSA_N, "e": "AQAB" });
+            key.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<Jwk>(key).unwrap()
+        };
+
+        assert!(key(json!({})).fits("PS512"));
+        assert!(!key(json!({})).fits("ES256"));
+        assert!(!key(json!({ "alg": "RS512" })).fits("RS256"));
+        assert!(!key(json!({ "use": "enc" })).fits("RS256"));
+        assert!(!key(json!({ "key_ops": ["encrypt"] })).fits("RS256"));
+        assert!(key(json!({ "key_ops": ["verify"] })).fits("RS256"));
+        assert!(!key(json!({})).fits("HS256"));
+    }
+
+    #[test]
+    fn the_allowed_algorithms_are_the_apps_else_the_providers_else_rs256() {
+        let list = |algs: &[&str]| algs.iter().map(|alg| (*alg).to_owned()).collect::<Vec<_>>();
+
+        assert_eq!(allowed_algorithms(&[], &[]), ["RS256"]);
+        assert_eq!(allowed_algorithms(&[], &list(&["ES256", "none", "HS256"])), ["ES256"]);
+        assert_eq!(allowed_algorithms(&list(&["PS256"]), &list(&["ES256"])), ["PS256"]);
+        assert_eq!(allowed_algorithms(&list(&["none", "HS512"]), &[]), ["RS256"]);
     }
 }

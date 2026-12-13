@@ -46,6 +46,10 @@ pub struct ProviderConfig {
     /// Scopes every login asks for besides `openid`, `email`, and `profile`, such as `roles`.
     /// Read from `{PROVIDER}_SCOPES`, separated by spaces or commas.
     pub scopes: Vec<String>,
+    /// The algorithms the provider's tokens may be signed with, such as `RS256`. When empty, those
+    /// the provider advertises, or else RS256. `none` and HMAC are never accepted. Read from
+    /// `{PROVIDER}_JWT_ALGORITHM`, separated by spaces or commas.
+    pub jwt_algorithm: Vec<String>,
     /// Whether to add the user info endpoint's claims to the profile. Read from
     /// `{PROVIDER}_USER_INFO`, on by default.
     pub user_info: bool,
@@ -61,6 +65,7 @@ impl ProviderConfig {
         Self {
             issuer: issuer.into(),
             scopes: Vec::new(),
+            jwt_algorithm: Vec::new(),
             user_info: true,
             post_logout_redirect: None,
         }
@@ -98,18 +103,24 @@ fn provider_from_env(env: &Env, name: &str) -> Option<ProviderConfig> {
         tracing::warn!("set {prefix}_ISSUER to log in with the `{name}` OpenID Connect provider");
         return None;
     };
-    let scopes: String = env.get(&format!("{prefix}_SCOPES")).unwrap_or_default();
+    let list = |key: &str| list(&env.get::<String>(&format!("{prefix}_{key}")).unwrap_or_default());
 
     Some(ProviderConfig {
         issuer,
-        scopes: scopes
-            .split([' ', ','])
-            .filter(|scope| !scope.is_empty())
-            .map(str::to_owned)
-            .collect(),
+        scopes: list("SCOPES"),
+        jwt_algorithm: list("JWT_ALGORITHM"),
         user_info: env.get(&format!("{prefix}_USER_INFO")).unwrap_or(true),
         post_logout_redirect: env.get(&format!("{prefix}_POST_LOGOUT_REDIRECT_URI")),
     })
+}
+
+/// A list separated by whitespace or commas.
+fn list(value: &str) -> Vec<String> {
+    value
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The prefix of a provider's variables, as social login spells it: `acme-id` reads `ACME_ID_*`.
@@ -130,6 +141,7 @@ mod tests {
             ("ACME_ID_POST_LOGOUT_REDIRECT_URI", "/goodbye"),
             ("OKTA_ISSUER", "https://example.okta.com"),
             ("OKTA_USER_INFO", "false"),
+            ("OKTA_JWT_ALGORITHM", "RS256, ES256"),
         ]));
 
         let acme = &config.providers["acme-id"];
@@ -138,6 +150,7 @@ mod tests {
         assert_eq!(acme.post_logout_redirect.as_deref(), Some("/goodbye"));
         assert!(acme.user_info);
         assert!(!config.providers["okta"].user_info);
+        assert_eq!(config.providers["okta"].jwt_algorithm, ["RS256", "ES256"]);
         assert!(!config.providers.contains_key("missing"));
     }
 }

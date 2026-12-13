@@ -254,3 +254,26 @@ async fn a_rotated_key_is_fetched_again(app: Application) {
     provider.log_in(&app).await.assert_ok();
     assert_eq!(fetches(), 2);
 }
+
+#[laravel::test(app = common::create)]
+async fn a_token_signed_with_an_algorithm_the_provider_doesnt_advertise_is_refused(app: Application) {
+    let message = refused(&app, |idp| {
+        idp.discovery["id_token_signing_alg_values_supported"] = json!(["RS256"]);
+    })
+    .await;
+
+    assert!(message.contains("not one of the allowed RS256"), "{message}");
+}
+
+fn pinned_to_ps256() -> Application {
+    common::configure()
+        .with_envs([("ACME_JWT_ALGORITHM", "PS256")])
+        .create()
+}
+
+#[laravel::test(app = pinned_to_ps256)]
+async fn the_app_can_pin_the_algorithms(app: Application) {
+    let message = refused(&app, |_| {}).await;
+
+    assert!(message.contains("not one of the allowed PS256"), "{message}");
+}
