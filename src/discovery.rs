@@ -315,7 +315,8 @@ impl Issuer {
         }
 
         let cached = self.keys.read().expect("keys lock").clone();
-        if let Some((keys, fetched_at)) = cached.as_ref().filter(|(_, fetched_at)| !self.expired(*fetched_at)) {
+        let fresh = cached.as_ref().filter(|(_, fetched_at)| !self.expired(*fetched_at));
+        if let Some((keys, fetched_at)) = fresh {
             if verified_by(&jws, keys) {
                 return Ok(jws);
             }
@@ -324,8 +325,10 @@ impl Issuer {
             }
         }
 
+        // Keys fetched again for a token they lack may have been rotated, so caches between here
+        // and the provider are skipped too...
         let keys = self
-            .fetch_keys()
+            .fetch_keys(fresh.is_some())
             .await
             .map_err(|error| format!("couldn't be checked: {error}"))?;
         if verified_by(&jws, &keys) {
@@ -334,7 +337,7 @@ impl Issuer {
         Err(unverified(&jws, &keys))
     }
 
-    async fn fetch_keys(&self) -> Result<Arc<JwkSet>, social::Error> {
+    async fn fetch_keys(&self, rotated: bool) -> Result<Arc<JwkSet>, social::Error> {
         let metadata = self.ensure().await?;
         let Some(jwks_uri) = &metadata.jwks_uri else {
             let prefix = laravel::config::social::Social::env_prefix(self.provider.as_str());
@@ -342,10 +345,11 @@ impl Issuer {
                 "the discovery document has no `jwks_uri`: set {prefix}_JWT_PUBLIC_KEY"
             )));
         };
-        let keys: JwkSet = self
-            .http
-            .get(jwks_uri)
-            .accept_json()
+        let mut request = self.http.get(jwks_uri).accept_json();
+        if rotated {
+            request = request.header("cache-control", "no-cache").header("pragma", "no-cache");
+        }
+        let keys: JwkSet = request
             .ensure_successful()
             .send()
             .await

@@ -266,6 +266,10 @@ async fn a_rotated_key_is_fetched_again(app: Application) {
     app.travel(2.minutes());
     provider.log_in(&app).await.assert_ok();
     assert_eq!(fetches(), 2);
+    // ...and caches between the app and the provider are skipped, since they'd have the old keys.
+    provider
+        .http
+        .assert_sent(|request| request.url().ends_with("/jwks") && request.has_header("cache-control", "no-cache"));
 }
 
 #[laravel::test(app = common::create)]
