@@ -7,7 +7,6 @@ use laravel::auth::social::{self, Driver, Email, Profile, Tokens};
 use laravel::config::Config;
 use serde_json::Value;
 
-use crate::config::ProviderConfig;
 use crate::discovery::Issuer;
 use crate::jwt;
 
@@ -19,14 +18,14 @@ pub(crate) struct OpenIdDriver {
 }
 
 impl OpenIdDriver {
-    pub(crate) fn new(issuer: Arc<Issuer>, provider: &ProviderConfig, config: &Config) -> Self {
+    pub(crate) fn new(issuer: Arc<Issuer>, config: &Config) -> Self {
         Self {
             client_id: config
                 .social
                 .client(issuer.provider().as_str())
                 .map(|client| client.client_id.clone()),
-            scopes: provider.all_scopes().into_iter().map(intern).collect(),
-            user_info: provider.user_info,
+            scopes: issuer.scopes().into_iter().map(intern).collect(),
+            user_info: issuer.user_info(),
             issuer,
         }
     }
@@ -72,7 +71,7 @@ impl Driver for OpenIdDriver {
         // 3.1.3.7 accepts in place of checking its signature...
         let mut claims = tokens.id_token()?;
         jwt::ClaimsCheck {
-            issuer: &metadata.issuer,
+            issuer: self.issuer.expected_issuer(&metadata),
             client_id,
             now: now(),
             leeway: jwt::LEEWAY,

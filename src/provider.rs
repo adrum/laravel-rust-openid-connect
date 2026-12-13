@@ -37,12 +37,17 @@ impl ServiceProvider for OpenIdConnect {
 
         for (name, settings) in providers {
             let provider = Provider::from(name);
+            let Some(url) = settings.base_url.clone() else {
+                let prefix = laravel::config::social::Social::env_prefix(provider.as_str());
+                tracing::warn!("set {prefix}_BASE_URL to log in with the `{provider}` OpenID Connect provider");
+                continue;
+            };
             let client = app.config().social.client(provider.as_str()).cloned();
-            let issuer = Arc::new(Issuer::new(provider.clone(), settings.clone(), client));
+            let issuer = Arc::new(Issuer::new(provider.clone(), url, settings.clone(), client));
             issuers.insert(provider.clone(), issuer.clone());
 
             app.social()
-                .extend(provider, move |config| OpenIdDriver::new(issuer, &settings, config));
+                .extend(provider, move |config| OpenIdDriver::new(issuer, config));
         }
 
         app.instance(Issuers(issuers));

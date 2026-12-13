@@ -6,7 +6,7 @@
 //! ```ini
 //! OIDC_PROVIDERS=acme
 //!
-//! ACME_ISSUER=https://id.example.com
+//! ACME_BASE_URL=https://id.example.com
 //! ACME_SCOPES=roles
 //! ACME_CLIENT_ID=
 //! ACME_CLIENT_SECRET=
@@ -36,13 +36,16 @@ pub struct OpenIdConnectConfig {
     pub providers: BTreeMap<String, ProviderConfig>,
 }
 
-/// One OpenID Connect provider.
-#[derive(Debug, Clone)]
+/// One OpenID Connect provider, a connection in socialiteproviders/openidconnect's terms.
+#[derive(Debug, Clone, Default)]
 pub struct ProviderConfig {
-    /// The issuer identifier, such as `https://id.example.com`. Discovery reads
-    /// `{issuer}/.well-known/openid-configuration`, and the document's `issuer` must equal this
-    /// exactly. Read from `{PROVIDER}_ISSUER`.
-    pub issuer: String,
+    /// The issuer's URL, such as `https://id.example.com`. Discovery reads
+    /// `{base_url}/.well-known/openid-configuration`. Read from `{PROVIDER}_BASE_URL`, or from a
+    /// `{PROVIDER}_ISSUER` set without it, which used to name the base.
+    pub base_url: Option<String>,
+    /// The `iss` the provider's tokens must name, instead of the discovery document's `issuer`.
+    /// Read from `{PROVIDER}_ISSUER` when `{PROVIDER}_BASE_URL` is set too.
+    pub issuer: Option<String>,
     /// Scopes every login asks for besides `openid`, `email`, and `profile`, such as `roles`.
     /// Read from `{PROVIDER}_SCOPES`, separated by spaces or commas.
     pub scopes: Vec<String>,
@@ -54,24 +57,21 @@ pub struct ProviderConfig {
     /// its `jwks_uri`. Read from `{PROVIDER}_JWT_PUBLIC_KEY`, where `\n` may stand for line breaks.
     pub jwt_public_key: Option<String>,
     /// Whether to add the user info endpoint's claims to the profile. Read from
-    /// `{PROVIDER}_USER_INFO`, on by default.
-    pub user_info: bool,
+    /// `{PROVIDER}_USER_INFO`, on unless set to `false`.
+    pub user_info: Option<bool>,
     /// Where the provider sends the browser after a [`logout`](crate::logout), unless the logout
     /// names another place. A path is relative to the application's URL. Read from
     /// `{PROVIDER}_POST_LOGOUT_REDIRECT_URI`.
-    pub post_logout_redirect: Option<String>,
+    pub post_logout_redirect_uri: Option<String>,
 }
 
 impl ProviderConfig {
+    /// A provider discovered at `base_url`, such as `https://id.example.com`.
     #[must_use]
-    pub fn new(issuer: impl Into<String>) -> Self {
+    pub fn new(base_url: impl Into<String>) -> Self {
         Self {
-            issuer: issuer.into(),
-            scopes: Vec::new(),
-            jwt_algorithm: Vec::new(),
-            jwt_public_key: None,
-            user_info: true,
-            post_logout_redirect: None,
+            base_url: Some(base_url.into()),
+            ..Self::default()
         }
     }
 
@@ -94,29 +94,40 @@ impl OpenIdConnectConfig {
             .split(',')
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .filter_map(|name| Some((name.to_owned(), provider_from_env(env, name)?)))
+            .map(|name| (name.to_owned(), ProviderConfig::from_env(env, name)))
             .collect();
 
         Self { providers }
     }
 }
 
-fn provider_from_env(env: &Env, name: &str) -> Option<ProviderConfig> {
-    let prefix = env_prefix(name);
-    let Some(issuer) = env.get::<String>(&format!("{prefix}_ISSUER")) else {
-        tracing::warn!("set {prefix}_ISSUER to log in with the `{name}` OpenID Connect provider");
-        return None;
-    };
-    let list = |key: &str| list(&env.get::<String>(&format!("{prefix}_{key}")).unwrap_or_default());
+impl ProviderConfig {
+    /// Reads the provider's settings from the variables named after it, as social login reads its
+    /// client: `acme-id` reads `ACME_ID_*`.
+    pub(crate) fn from_env(env: &Env, name: &str) -> Self {
+        let prefix = env_prefix(name);
+        let string = |key: &str| {
+            env.get::<String>(&format!("{prefix}_{key}"))
+                .filter(|value| !value.trim().is_empty())
+        };
+        let list = |key: &str| list(&string(key).unwrap_or_default());
 
-    Some(ProviderConfig {
-        issuer,
-        scopes: list("SCOPES"),
-        jwt_algorithm: list("JWT_ALGORITHM"),
-        jwt_public_key: env.get(&format!("{prefix}_JWT_PUBLIC_KEY")),
-        user_info: env.get(&format!("{prefix}_USER_INFO")).unwrap_or(true),
-        post_logout_redirect: env.get(&format!("{prefix}_POST_LOGOUT_REDIRECT_URI")),
-    })
+        // `ISSUER` used to name the discovery base. Alone, it still does...
+        let (base_url, issuer) = match (string("BASE_URL"), string("ISSUER")) {
+            (None, Some(issuer)) => (Some(issuer), None),
+            settings => settings,
+        };
+
+        Self {
+            base_url,
+            issuer,
+            scopes: list("SCOPES"),
+            jwt_algorithm: list("JWT_ALGORITHM"),
+            jwt_public_key: string("JWT_PUBLIC_KEY"),
+            user_info: env.get(&format!("{prefix}_USER_INFO")),
+            post_logout_redirect_uri: string("POST_LOGOUT_REDIRECT_URI"),
+        }
+    }
 }
 
 /// A list separated by whitespace or commas.
@@ -140,22 +151,39 @@ mod tests {
     #[test]
     fn providers_read_their_settings_from_variables_named_after_them() {
         let config = OpenIdConnectConfig::from_env(&Env::from_iter([
-            ("OIDC_PROVIDERS", "acme-id, okta,missing"),
-            ("ACME_ID_ISSUER", "https://id.example.com"),
+            ("OIDC_PROVIDERS", "acme-id, okta"),
+            ("ACME_ID_BASE_URL", "https://id.example.com"),
+            ("ACME_ID_ISSUER", "https://issuer.example.com"),
             ("ACME_ID_SCOPES", "roles, openid"),
             ("ACME_ID_POST_LOGOUT_REDIRECT_URI", "/goodbye"),
-            ("OKTA_ISSUER", "https://example.okta.com"),
+            ("OKTA_BASE_URL", "https://example.okta.com"),
             ("OKTA_USER_INFO", "false"),
             ("OKTA_JWT_ALGORITHM", "RS256, ES256"),
         ]));
 
         let acme = &config.providers["acme-id"];
-        assert_eq!(acme.issuer, "https://id.example.com");
+        assert_eq!(acme.base_url.as_deref(), Some("https://id.example.com"));
+        assert_eq!(acme.issuer.as_deref(), Some("https://issuer.example.com"));
         assert_eq!(acme.all_scopes(), ["openid", "email", "profile", "roles"]);
-        assert_eq!(acme.post_logout_redirect.as_deref(), Some("/goodbye"));
-        assert!(acme.user_info);
-        assert!(!config.providers["okta"].user_info);
-        assert_eq!(config.providers["okta"].jwt_algorithm, ["RS256", "ES256"]);
-        assert!(!config.providers.contains_key("missing"));
+        assert_eq!(acme.post_logout_redirect_uri.as_deref(), Some("/goodbye"));
+        assert_eq!(acme.user_info, None);
+        let okta = &config.providers["okta"];
+        assert_eq!(okta.user_info, Some(false));
+        assert_eq!(okta.jwt_algorithm, ["RS256", "ES256"]);
+        assert_eq!(okta.issuer, None);
+    }
+
+    #[test]
+    fn an_issuer_set_alone_is_the_base_url_as_before() {
+        let config = OpenIdConnectConfig::from_env(&Env::from_iter([
+            ("OIDC_PROVIDERS", "acme"),
+            ("ACME_ISSUER", "https://id.example.com"),
+        ]));
+
+        assert_eq!(
+            config.providers["acme"].base_url.as_deref(),
+            Some("https://id.example.com")
+        );
+        assert_eq!(config.providers["acme"].issuer, None);
     }
 }

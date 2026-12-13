@@ -60,7 +60,7 @@ pub struct Issuer {
 }
 
 impl Issuer {
-    pub(crate) fn new(provider: Provider, settings: ProviderConfig, client: Option<Credentials>) -> Self {
+    pub(crate) fn new(provider: Provider, url: String, settings: ProviderConfig, client: Option<Credentials>) -> Self {
         let public_key = settings.jwt_public_key.as_deref().map(|pem| {
             crate::pem::public_key(pem)
                 .map(|key| Arc::new(JwkSet { keys: vec![key] }))
@@ -73,7 +73,7 @@ impl Issuer {
         Self {
             public_key,
             provider,
-            url: settings.issuer.clone(),
+            url,
             settings,
             client,
             http: Client::new().configure_transport(|transport| transport.redirect(reqwest::redirect::Policy::none())),
@@ -89,7 +89,7 @@ impl Issuer {
         &self.provider
     }
 
-    /// The issuer identifier, as configured.
+    /// The URL discovery reads `/.well-known/openid-configuration` under.
     #[must_use]
     pub fn url(&self) -> &str {
         &self.url
@@ -100,6 +100,17 @@ impl Issuer {
         self.client.as_ref()
     }
 
+    /// The provider's settings.
+    pub(crate) fn settings(&self) -> &ProviderConfig {
+        &self.settings
+    }
+
+    /// The `iss` the provider's tokens must name: the configured issuer, or else the discovery
+    /// document's.
+    pub(crate) fn expected_issuer<'a>(&'a self, metadata: &'a Metadata) -> &'a str {
+        self.settings.issuer.as_deref().unwrap_or(&metadata.issuer)
+    }
+
     /// The scopes every login asks for.
     pub(crate) fn scopes(&self) -> Vec<String> {
         self.settings.all_scopes()
@@ -107,7 +118,7 @@ impl Issuer {
 
     /// Whether a login merges the user info endpoint's claims.
     pub(crate) fn user_info(&self) -> bool {
-        self.settings.user_info
+        self.settings.user_info.unwrap_or(true)
     }
 
     /// The HTTP client that calls the provider. It follows no redirects, so the client's
@@ -139,8 +150,10 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// Fails with [`social::Error::Provider`] when the issuer can't be reached, its document
-    /// can't be read, or the document names another issuer (OpenID Connect Discovery 4.3).
+    /// Fails with [`social::Error::Provider`] when the issuer can't be reached or its document
+    /// can't be read. The document's `issuer` may differ from the URL, such as Entra's
+    /// `{tenantid}` template or Auth0's trailing slash: it's what tokens' `iss` must match, unless
+    /// `{PROVIDER}_ISSUER` names another.
     pub async fn discover(&self) -> Result<Arc<Metadata>, social::Error> {
         let url = format!("{}/.well-known/openid-configuration", self.url.trim_end_matches('/'));
         let metadata: Metadata = self
@@ -152,13 +165,6 @@ impl Issuer {
             .await
             .and_then(|response| response.json())
             .map_err(|error| self.error(format!("couldn't read the discovery document at {url}: {error}")))?;
-        if metadata.issuer != self.url {
-            return Err(self.error(format!(
-                "the discovery document names the issuer `{}`, not `{}`",
-                metadata.issuer, self.url
-            )));
-        }
-
         let metadata = Arc::new(metadata);
         *self.metadata.write().expect("discovery lock") = Some(metadata.clone());
         Ok(metadata)

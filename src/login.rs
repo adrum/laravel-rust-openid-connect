@@ -491,7 +491,7 @@ async fn verify_id_token(
         return Err("has another nonce than the login's".into());
     }
     ClaimsCheck {
-        issuer: &metadata.issuer,
+        issuer: issuer.expected_issuer(metadata),
         client_id: &client.client_id,
         now: now(),
         leeway: jwt::LEEWAY,

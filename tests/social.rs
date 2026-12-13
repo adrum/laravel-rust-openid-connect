@@ -2,7 +2,6 @@ mod common;
 
 use common::{CLIENT_ID, ISSUER, id_token_claims, provider};
 use laravel::auth::social::{self, Provider};
-use laravel::http::client;
 use laravel::testing::prelude::*;
 use serde_json::json;
 use url::Url;
@@ -128,25 +127,6 @@ async fn user_info_for_another_user_is_refused(app: Application) {
     );
 
     log_in(&app).await.assert_status(502);
-}
-
-#[laravel::test(app = common::create)]
-async fn a_discovery_document_for_another_issuer_is_refused(_app: Application) {
-    let mut discovery = common::discovery();
-    discovery["issuer"] = json!("https://evil.example.test");
-    let _http = client::fake().with("id.example.test/*", discovery);
-
-    let issuer = laravel_openid_connect::issuer("acme").await.unwrap();
-
-    assert!(
-        issuer
-            .discover()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("evil.example.test")
-    );
-    assert!(issuer.metadata().is_none());
 }
 
 #[laravel::test(app = common::create)]

@@ -2,7 +2,7 @@
 
 An OpenID Connect client for [Laravel for Rust](https://laravel.com/rust/docs). Each provider you name is configured from its issuer's discovery document, and its logins are checked the way OpenID Connect asks.
 
-- Discovery from `{issuer}/.well-known/openid-configuration`, refreshed hourly
+- Discovery from `{base_url}/.well-known/openid-configuration`, refreshed hourly
 - The authorization code flow with `state`, PKCE (`S256`), and a `nonce`, kept in the session
 - ID tokens verified against the provider's JWKS (RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA), with keys fetched again when the provider rotates them
 - ID token checks: `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `nonce`, `at_hash`, and `sub`
@@ -33,11 +33,12 @@ Name your providers in `OIDC_PROVIDERS`. Each one reads its settings from variab
 ```ini
 OIDC_PROVIDERS=acme
 
-ACME_ISSUER=https://id.example.com
+ACME_BASE_URL=https://id.example.com
 ACME_CLIENT_ID=
 ACME_CLIENT_SECRET=
 
 # Optional
+ACME_ISSUER=                           # the `iss` tokens must name, instead of the discovery document's
 ACME_SCOPES=roles                      # added to openid, email, and profile
 ACME_USER_INFO=true                    # merge the user info endpoint's claims
 ACME_JWT_ALGORITHM=RS256,ES256         # pin the signing algorithms
@@ -46,7 +47,7 @@ ACME_POST_LOGOUT_REDIRECT_URI=/        # where the provider sends users after lo
 ACME_REDIRECT_URI=/auth/acme/callback  # social login's callback, if it differs
 ```
 
-The issuer must match the discovery document's `issuer` exactly. Register `https://your-app.test/auth/acme/callback` as the client's redirect URI with the provider.
+Discovery reads `{BASE_URL}/.well-known/openid-configuration`, and tokens must name the document's `issuer`, which may differ from the URL, unless `{PROVIDER}_ISSUER` names another. `{PROVIDER}_ISSUER` used to name the discovery base, and set alone, it still does. Register `https://your-app.test/auth/acme/callback` as the client's redirect URI with the provider.
 
 You can also add providers in code:
 

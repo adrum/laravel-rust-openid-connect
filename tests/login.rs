@@ -308,3 +308,36 @@ async fn a_provider_without_a_jwks_uri_needs_a_public_key(app: Application) {
 
     assert!(message.contains("ACME_JWT_PUBLIC_KEY"), "{message}");
 }
+
+#[laravel::test(app = common::create)]
+async fn tokens_must_name_the_issuer_the_discovery_document_names(app: Application) {
+    // Auth0's issuer has a trailing slash its URL lacks...
+    let provider = FakeProvider::new();
+    provider.change(|idp| {
+        idp.discovery["issuer"] = json!(format!("{ISSUER}/"));
+        idp.claims["iss"] = json!(format!("{ISSUER}/"));
+    });
+    provider.log_in(&app).await.assert_ok();
+
+    let message = refused(&app, |idp| idp.discovery["issuer"] = json!(format!("{ISSUER}/"))).await;
+    assert!(message.contains("issued by"), "{message}");
+}
+
+fn with_an_issuer_override() -> Application {
+    common::configure()
+        .with_envs([
+            ("ACME_BASE_URL", ISSUER),
+            ("ACME_ISSUER", "https://tenant.example.test"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = with_an_issuer_override)]
+async fn the_issuer_setting_overrides_the_expected_iss(app: Application) {
+    let provider = FakeProvider::new();
+    provider.change(|idp| idp.claims["iss"] = json!("https://tenant.example.test"));
+    provider.log_in(&app).await.assert_ok();
+
+    let message = refused(&app, |_| {}).await;
+    assert!(message.contains("tenant.example.test"), "{message}");
+}

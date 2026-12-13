@@ -4,7 +4,7 @@
 //!
 //! ```ini
 //! OIDC_PROVIDERS=acme
-//! ACME_ISSUER=https://id.example.com
+//! ACME_BASE_URL=https://id.example.com
 //! ACME_CLIENT_ID=
 //! ACME_CLIENT_SECRET=
 //! ```

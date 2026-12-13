@@ -137,13 +137,7 @@ impl PendingLogout {
         let config = laravel::config();
         let return_to = self
             .return_to
-            .or_else(|| {
-                config
-                    .section::<crate::OpenIdConnectConfig>()
-                    .providers
-                    .get(self.provider.as_str())
-                    .and_then(|provider| provider.post_logout_redirect.clone())
-            })
+            .or_else(|| issuer.settings().post_logout_redirect_uri.clone())
             .map(|url| laravel::url::to(&url));
 
         let Some(endpoint) = &metadata.end_session_endpoint else {
@@ -249,7 +243,7 @@ async fn verify(provider: &Provider, token: &str) -> Result<BackchannelLogout, S
 
     let claims = &jws.claims;
     ClaimsCheck {
-        issuer: &metadata.issuer,
+        issuer: issuer.expected_issuer(&metadata),
         client_id: &client_id,
         now: now(),
         leeway: jwt::LEEWAY,

@@ -25,7 +25,7 @@ pub fn configure() -> ApplicationBuilder {
         .with_envs([
             ("APP_URL", "https://app.example.test"),
             ("OIDC_PROVIDERS", "acme"),
-            ("ACME_ISSUER", ISSUER),
+            ("ACME_BASE_URL", ISSUER),
             ("ACME_SCOPES", "roles"),
             ("ACME_CLIENT_ID", CLIENT_ID),
             ("ACME_CLIENT_SECRET", "secret"),
