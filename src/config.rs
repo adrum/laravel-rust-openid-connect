@@ -50,6 +50,9 @@ pub struct ProviderConfig {
     /// the provider advertises, or else RS256. `none` and HMAC are never accepted. Read from
     /// `{PROVIDER}_JWT_ALGORITHM`, separated by spaces or commas.
     pub jwt_algorithm: Vec<String>,
+    /// A PEM public key or certificate that verifies the provider's tokens instead of the keys at
+    /// its `jwks_uri`. Read from `{PROVIDER}_JWT_PUBLIC_KEY`, where `\n` may stand for line breaks.
+    pub jwt_public_key: Option<String>,
     /// Whether to add the user info endpoint's claims to the profile. Read from
     /// `{PROVIDER}_USER_INFO`, on by default.
     pub user_info: bool,
@@ -66,6 +69,7 @@ impl ProviderConfig {
             issuer: issuer.into(),
             scopes: Vec::new(),
             jwt_algorithm: Vec::new(),
+            jwt_public_key: None,
             user_info: true,
             post_logout_redirect: None,
         }
@@ -109,6 +113,7 @@ fn provider_from_env(env: &Env, name: &str) -> Option<ProviderConfig> {
         issuer,
         scopes: list("SCOPES"),
         jwt_algorithm: list("JWT_ALGORITHM"),
+        jwt_public_key: env.get(&format!("{prefix}_JWT_PUBLIC_KEY")),
         user_info: env.get(&format!("{prefix}_USER_INFO")).unwrap_or(true),
         post_logout_redirect: env.get(&format!("{prefix}_POST_LOGOUT_REDIRECT_URI")),
     })

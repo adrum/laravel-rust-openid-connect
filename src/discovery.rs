@@ -24,7 +24,8 @@ pub struct Metadata {
     pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
-    pub jwks_uri: String,
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
     #[serde(default)]
     pub userinfo_endpoint: Option<String>,
     #[serde(default)]
@@ -51,6 +52,8 @@ pub struct Issuer {
     settings: ProviderConfig,
     client: Option<Credentials>,
     http: Client,
+    /// The configured public key, which replaces the JWKS, or why it can't be read.
+    public_key: Option<Result<Arc<JwkSet>, String>>,
     metadata: RwLock<Option<Arc<Metadata>>>,
     keys: RwLock<Option<(Arc<JwkSet>, i64)>>,
     discovering: AtomicBool,
@@ -58,7 +61,17 @@ pub struct Issuer {
 
 impl Issuer {
     pub(crate) fn new(provider: Provider, settings: ProviderConfig, client: Option<Credentials>) -> Self {
+        let public_key = settings.jwt_public_key.as_deref().map(|pem| {
+            crate::pem::public_key(pem)
+                .map(|key| Arc::new(JwkSet { keys: vec![key] }))
+                .map_err(|problem| format!("couldn't be checked: the configured public key {problem}"))
+        });
+        if let Some(Err(problem)) = &public_key {
+            tracing::warn!("{provider}'s tokens {problem}");
+        }
+
         Self {
+            public_key,
             provider,
             url: settings.issuer.clone(),
             settings,
@@ -192,6 +205,15 @@ impl Issuer {
             ));
         }
 
+        if let Some(public_key) = &self.public_key {
+            let keys = public_key.as_ref().map_err(Clone::clone)?;
+            return if verified_by(&jws, keys) {
+                Ok(jws)
+            } else {
+                Err(unverified(&jws, keys))
+            };
+        }
+
         let cached = self.keys.read().expect("keys lock").clone();
         if let Some((keys, fetched_at)) = &cached {
             if verified_by(&jws, keys) {
@@ -214,15 +236,21 @@ impl Issuer {
 
     async fn fetch_keys(&self) -> Result<Arc<JwkSet>, social::Error> {
         let metadata = self.ensure().await?;
+        let Some(jwks_uri) = &metadata.jwks_uri else {
+            let prefix = laravel::config::social::Social::env_prefix(self.provider.as_str());
+            return Err(self.error(format!(
+                "the discovery document has no `jwks_uri`: set {prefix}_JWT_PUBLIC_KEY"
+            )));
+        };
         let keys: JwkSet = self
             .http
-            .get(&metadata.jwks_uri)
+            .get(jwks_uri)
             .accept_json()
             .ensure_successful()
             .send()
             .await
             .and_then(|response| response.json())
-            .map_err(|error| self.error(format!("couldn't read the keys at {}: {error}", metadata.jwks_uri)))?;
+            .map_err(|error| self.error(format!("couldn't read the keys at {jwks_uri}: {error}")))?;
 
         let keys = Arc::new(keys);
         *self.keys.write().expect("keys lock") = Some((keys.clone(), now()));

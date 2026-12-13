@@ -277,3 +277,34 @@ async fn the_app_can_pin_the_algorithms(app: Application) {
 
     assert!(message.contains("not one of the allowed PS256"), "{message}");
 }
+
+fn with_a_public_key() -> Application {
+    common::configure()
+        .with_envs([("ACME_JWT_PUBLIC_KEY", common::signing_key_pem().replace('\n', "\\n"))])
+        .create()
+}
+
+#[laravel::test(app = with_a_public_key)]
+async fn a_configured_public_key_replaces_the_jwks(app: Application) {
+    let provider = FakeProvider::new();
+    provider.change(|idp| {
+        idp.discovery.as_object_mut().unwrap().remove("jwks_uri");
+        idp.header.as_object_mut().unwrap().remove("kid");
+    });
+
+    provider.log_in(&app).await.assert_ok();
+
+    provider
+        .http
+        .assert_not_sent(|request| request.url().ends_with("/jwks"));
+}
+
+#[laravel::test(app = common::create)]
+async fn a_provider_without_a_jwks_uri_needs_a_public_key(app: Application) {
+    let message = refused(&app, |idp| {
+        drop(idp.discovery.as_object_mut().unwrap().remove("jwks_uri"))
+    })
+    .await;
+
+    assert!(message.contains("ACME_JWT_PUBLIC_KEY"), "{message}");
+}

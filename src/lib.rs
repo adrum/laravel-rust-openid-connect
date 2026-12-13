@@ -34,6 +34,7 @@ mod driver;
 mod jwt;
 mod login;
 mod logout;
+mod pem;
 mod provider;
 
 pub use config::{OpenIdConnectConfig, ProviderConfig};

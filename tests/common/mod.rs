@@ -193,6 +193,23 @@ pub fn signing_jwk_for(kid: &str) -> Value {
     })
 }
 
+/// The provider's `key-1` as a PEM public key, for `{PROVIDER}_JWT_PUBLIC_KEY`.
+pub fn signing_key_pem() -> String {
+    use base64::engine::general_purpose::STANDARD;
+
+    // A P-256 SubjectPublicKeyInfo is this prefix, then the uncompressed point...
+    let mut der = vec![
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
+        0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+    der.extend_from_slice(signing_key().verifying_key().to_sec1_point(false).as_bytes());
+
+    format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----",
+        STANDARD.encode(der)
+    )
+}
+
 /// A JWT signed with the provider's ES256 key.
 pub fn signed_jwt(claims: &Value) -> String {
     let input = format!(
