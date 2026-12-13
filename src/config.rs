@@ -120,6 +120,12 @@ pub struct ProviderConfig {
     /// the check off, for applications that handle replays themselves. Read from
     /// `{PROVIDER}_LOGOUT_TOKEN_REPLAY_TTL`.
     pub logout_token_replay_ttl: Option<u64>,
+    /// How many seconds the discovery document and the keys are kept before they're fetched again,
+    /// an hour unless set. Read from `{PROVIDER}_CACHE_TTL`.
+    pub cache_ttl: Option<u64>,
+    /// How many seconds the provider's clock may drift from the application's when checking a
+    /// token's `exp`, `nbf`, and `iat`, none unless set. Read from `{PROVIDER}_CLOCK_SKEW`.
+    pub clock_skew: Option<u64>,
     /// Where the provider sends the browser after a [`logout`](crate::logout), unless the logout
     /// names another place. A path is relative to the application's URL. Read from
     /// `{PROVIDER}_POST_LOGOUT_REDIRECT_URI`.
@@ -180,6 +186,8 @@ impl ProviderConfig {
             user_info: self.user_info.or(defaults.user_info),
             post_logout_redirect_uri: self.post_logout_redirect_uri.or(defaults.post_logout_redirect_uri),
             logout_token_replay_ttl: self.logout_token_replay_ttl.or(defaults.logout_token_replay_ttl),
+            cache_ttl: self.cache_ttl.or(defaults.cache_ttl),
+            clock_skew: self.clock_skew.or(defaults.clock_skew),
         }
     }
 }
@@ -284,6 +292,8 @@ impl ProviderConfig {
             user_info: env.get(&format!("{prefix}_USER_INFO")),
             post_logout_redirect_uri: string("POST_LOGOUT_REDIRECT_URI"),
             logout_token_replay_ttl: env.get(&format!("{prefix}_LOGOUT_TOKEN_REPLAY_TTL")),
+            cache_ttl: env.get(&format!("{prefix}_CACHE_TTL")),
+            clock_skew: env.get(&format!("{prefix}_CLOCK_SKEW")),
         }
     }
 }
@@ -323,6 +333,8 @@ mod tests {
             ("OKTA_VERIFY_JWT", "false"),
             ("OKTA_USE_NONCE", "false"),
             ("OKTA_LOGOUT_TOKEN_REPLAY_TTL", "0"),
+            ("OKTA_CACHE_TTL", "600"),
+            ("OKTA_CLOCK_SKEW", "30"),
             ("ACME_ID_TOKEN_AUTH_METHOD", "private_key_jwt"),
         ]));
 
@@ -342,6 +354,7 @@ mod tests {
         assert_eq!((okta.verify_jwt, okta.use_nonce), (Some(false), Some(false)));
         assert_eq!((acme.verify_jwt, acme.use_nonce), (None, None));
         assert_eq!(okta.logout_token_replay_ttl, Some(0));
+        assert_eq!((okta.cache_ttl, okta.clock_skew), (Some(600), Some(30)));
         assert_eq!(acme.token_auth_method, None);
         assert_eq!(okta.all_scopes(&providers::Generic), ["openid", "email", "profile"]);
     }

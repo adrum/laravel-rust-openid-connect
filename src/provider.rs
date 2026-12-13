@@ -68,12 +68,20 @@ impl ServiceProvider for OpenIdConnect {
                 .extend(provider, move |config| OpenIdDriver::new(issuer, config));
         }
 
+        // The tick discovers each provider again once its cache TTL passes, so it runs as often as
+        // the shortest one asks, between once a minute and once an hour...
+        let every = issuers
+            .values()
+            .map(|issuer| issuer.cache_ttl())
+            .min()
+            .unwrap_or(3600)
+            .clamp(60, 3600);
         app.instance(Issuers(issuers));
         app.ticks()
-            .every(1.hour(), discovery::refresh)
+            .every(every.seconds(), discovery::refresh)
             .name("openid-connect:discover")
             .immediately()
-            .jitter(5.minutes());
+            .jitter((every / 10).seconds());
         app.routing().web(|route| {
             route
                 .post("/auth/{provider}/backchannel-logout", logout::backchannel)

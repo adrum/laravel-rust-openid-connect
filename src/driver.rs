@@ -74,7 +74,7 @@ impl Driver for OpenIdDriver {
             validator: self.issuer.issuer_validator(),
             client_id,
             now: now(),
-            leeway: jwt::LEEWAY,
+            leeway: self.issuer.clock_skew(),
             require_iat: false,
         }
         .check(&claims)

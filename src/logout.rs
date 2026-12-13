@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::discovery::issuer;
 use crate::driver::now;
-use crate::jwt::{self, ClaimsCheck};
+use crate::jwt::ClaimsCheck;
 use crate::login::{LOGIN_KEY, SessionLogin};
 
 /// The event a logout token must carry (Back-Channel Logout 2.4).
@@ -283,7 +283,7 @@ async fn verify_claims(provider: &Provider, token: &str) -> Result<Value, String
         validator: issuer.issuer_validator(),
         client_id: &client_id,
         now: now(),
-        leeway: jwt::LEEWAY,
+        leeway: issuer.clock_skew(),
         require_iat: true,
     }
     .check(claims)?;
@@ -304,7 +304,12 @@ async fn verify_claims(provider: &Provider, token: &str) -> Result<Value, String
 
     // The `jti` is claimed last, once the token is known to be genuine, so a forged token can't
     // use up a real one's...
-    let ttl = replay_ttl(issuer.settings().logout_token_replay_ttl, claims, now(), jwt::LEEWAY);
+    let ttl = replay_ttl(
+        issuer.settings().logout_token_replay_ttl,
+        claims,
+        now(),
+        issuer.clock_skew(),
+    );
     if ttl > 0 {
         let key = format!("openid-connect:jti:{provider}:{}", digest(&jti));
         let first_use = laravel::cache::add(&key, true, ttl.seconds())

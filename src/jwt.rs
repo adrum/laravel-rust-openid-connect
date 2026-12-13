@@ -6,9 +6,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// How far a provider's clock may drift from ours, in seconds.
-pub(crate) const LEEWAY: i64 = 60;
-
 /// The algorithms a signature may use, whatever a provider advertises or the application allows.
 /// `none` and the HMAC algorithms are never accepted: the first proves nothing, and the second
 /// would make a public key, or the client secret, a key anyone holding it could sign with.

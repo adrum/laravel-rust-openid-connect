@@ -510,3 +510,68 @@ async fn without_jwt_verification_the_signature_is_skipped_but_the_claims_are_ch
     .await;
     assert!(message.contains("meant for this application"), "{message}");
 }
+
+#[laravel::test(app = common::create)]
+async fn tokens_get_no_clock_skew_unless_configured(app: Application) {
+    let now = laravel::now().timestamp().as_second();
+
+    let message = refused(&app, move |idp| idp.claims["exp"] = json!(now - 5)).await;
+    assert!(message.contains("expired"), "{message}");
+}
+
+fn with_clock_skew() -> Application {
+    common::configure().with_envs([("ACME_CLOCK_SKEW", "60")]).create()
+}
+
+#[laravel::test(app = with_clock_skew)]
+async fn the_clock_skew_forgives_a_providers_drifting_clock(app: Application) {
+    let now = laravel::now().timestamp().as_second();
+    let provider = FakeProvider::new();
+    provider.change(|idp| {
+        idp.claims["exp"] = json!(now - 30);
+        idp.claims["iat"] = json!(now + 30);
+    });
+
+    provider.log_in(&app).await.assert_ok();
+}
+
+fn with_cache_ttl() -> Application {
+    common::configure().with_envs([("ACME_CACHE_TTL", "600")]).create()
+}
+
+#[laravel::test(app = with_cache_ttl)]
+async fn the_discovery_document_and_keys_are_kept_for_the_cache_ttl(app: Application) {
+    let provider = FakeProvider::new();
+    let now = laravel::now().timestamp().as_second();
+    provider.change(|idp| idp.claims["exp"] = json!(now + 3600));
+    let fetches = |path: &str| {
+        provider
+            .http
+            .sent()
+            .iter()
+            .filter(|request| request.url().ends_with(path))
+            .count()
+    };
+
+    provider.log_in(&app).await.assert_ok();
+    app.travel(5.minutes());
+    provider.log_in(&app).await.assert_ok();
+    assert_eq!((fetches("openid-configuration"), fetches("/jwks")), (1, 1));
+
+    app.travel(6.minutes());
+    provider.log_in(&app).await.assert_ok();
+    assert_eq!((fetches("openid-configuration"), fetches("/jwks")), (2, 2));
+}
+
+#[laravel::test(app = with_cache_ttl)]
+async fn a_stale_discovery_document_is_used_while_the_provider_is_down(app: Application) {
+    let provider = FakeProvider::new();
+    let now = laravel::now().timestamp().as_second();
+    provider.change(|idp| idp.claims["exp"] = json!(now + 3600));
+    provider.log_in(&app).await.assert_ok();
+
+    app.travel(11.minutes());
+    provider.change(|idp| idp.discovery = json!("down"));
+
+    provider.log_in(&app).await.assert_ok();
+}

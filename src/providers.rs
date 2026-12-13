@@ -106,7 +106,7 @@ fn replace_ignoring_case(text: &str, pattern: &str, with: &str) -> String {
 ///
 ///         ProviderConfig {
 ///             scopes: vec!["email".into(), "mycorp:roles".into()],
-///             require_email: Some(true),
+///             clock_skew: Some(30),
 ///             ..ProviderConfig::new(format!("https://sso.mycorp.example/tenants/{tenant}"))
 ///         }
 ///     }

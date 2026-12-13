@@ -20,6 +20,10 @@ use crate::providers::{DefaultIssuerValidator, IdentityProvider, IssuerValidator
 /// tokens can't make every request fetch the keys again...
 const KEYS_REFETCH_AFTER: i64 = 60;
 
+/// How many seconds the discovery document and the keys are kept, unless `{PROVIDER}_CACHE_TTL`
+/// says otherwise.
+const DEFAULT_CACHE_TTL: i64 = 3600;
+
 /// What a provider's discovery document says about it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Metadata {
@@ -57,7 +61,7 @@ pub struct Issuer {
     http: Client,
     /// The configured public key, which replaces the JWKS, or why it can't be read.
     public_key: Option<Result<Arc<JwkSet>, String>>,
-    metadata: RwLock<Option<Arc<Metadata>>>,
+    metadata: RwLock<Option<(Arc<Metadata>, i64)>>,
     keys: RwLock<Option<(Arc<JwkSet>, i64)>>,
     discovering: AtomicBool,
 }
@@ -179,19 +183,57 @@ impl Issuer {
     /// What discovery last found, or `None` before it first succeeds.
     #[must_use]
     pub fn metadata(&self) -> Option<Arc<Metadata>> {
-        self.metadata.read().expect("discovery lock").clone()
+        let metadata = self.metadata.read().expect("discovery lock");
+        metadata.as_ref().map(|(metadata, _)| metadata.clone())
     }
 
-    /// The discovery document, fetched now if it hasn't been yet.
+    /// The discovery document, fetched now if it hasn't been yet or is older than
+    /// `{PROVIDER}_CACHE_TTL`. When fetching it again fails, the document from before is used until
+    /// a fetch succeeds.
     ///
     /// # Errors
     ///
-    /// Fails like [`discover`](Self::discover).
+    /// Fails like [`discover`](Self::discover) when no document was fetched before.
     pub async fn ensure(&self) -> Result<Arc<Metadata>, social::Error> {
-        match self.metadata() {
-            Some(metadata) => Ok(metadata),
+        let cached = self.metadata.read().expect("discovery lock").clone();
+        match cached {
+            Some((metadata, fetched_at)) if !self.expired(fetched_at) => Ok(metadata),
+            Some((metadata, _)) => match self.discover().await {
+                Ok(fresh) => Ok(fresh),
+                Err(error) => {
+                    tracing::warn!("{error}; using the discovery document fetched before");
+                    Ok(metadata)
+                }
+            },
             None => self.discover().await,
         }
+    }
+
+    /// Whether the discovery document is missing or older than `{PROVIDER}_CACHE_TTL`.
+    pub(crate) fn is_stale(&self) -> bool {
+        let metadata = self.metadata.read().expect("discovery lock");
+        metadata
+            .as_ref()
+            .is_none_or(|(_, fetched_at)| self.expired(*fetched_at))
+    }
+
+    /// How many seconds the discovery document and the keys are kept, an hour unless set.
+    pub(crate) fn cache_ttl(&self) -> i64 {
+        self.settings
+            .cache_ttl
+            .map_or(DEFAULT_CACHE_TTL, |ttl| i64::try_from(ttl).unwrap_or(i64::MAX))
+    }
+
+    fn expired(&self, fetched_at: i64) -> bool {
+        now() - fetched_at >= self.cache_ttl()
+    }
+
+    /// How far, in seconds, the provider's clock may drift from the application's when checking
+    /// a token's `exp`, `nbf`, and `iat`. None unless set.
+    pub(crate) fn clock_skew(&self) -> i64 {
+        self.settings
+            .clock_skew
+            .map_or(0, |skew| i64::try_from(skew).unwrap_or(i64::MAX))
     }
 
     /// Fetches the discovery document from `{issuer}/.well-known/openid-configuration` and keeps
@@ -216,7 +258,7 @@ impl Issuer {
             .and_then(|response| response.json())
             .map_err(|error| self.error(format!("couldn't read the discovery document at {url}: {error}")))?;
         let metadata = Arc::new(metadata);
-        *self.metadata.write().expect("discovery lock") = Some(metadata.clone());
+        *self.metadata.write().expect("discovery lock") = Some((metadata.clone(), now()));
         Ok(metadata)
     }
 
@@ -271,7 +313,7 @@ impl Issuer {
         }
 
         let cached = self.keys.read().expect("keys lock").clone();
-        if let Some((keys, fetched_at)) = &cached {
+        if let Some((keys, fetched_at)) = cached.as_ref().filter(|(_, fetched_at)| !self.expired(*fetched_at)) {
             if verified_by(&jws, keys) {
                 return Ok(jws);
             }
@@ -395,10 +437,11 @@ pub async fn issuer(provider: impl Into<Provider>) -> laravel::Result<Arc<Issuer
         .ok_or_else(|| social::Error::UnknownProvider(provider).into())
 }
 
-/// Discovers every provider again, as the `openid-connect:discover` tick does in the server and
-/// queue workers. One provider failing doesn't stop the others.
+/// Discovers every provider whose document is missing or older than its cache TTL, as the
+/// `openid-connect:discover` tick does in the server and queue workers. One provider failing
+/// doesn't stop the others.
 pub(crate) async fn refresh(issuers: laravel::container::Inject<Issuers>) -> laravel::Result<()> {
-    for issuer in issuers.iter() {
+    for issuer in issuers.iter().filter(|issuer| issuer.is_stale()) {
         if let Err(error) = issuer.discover().await {
             laravel::report(error);
         }

@@ -660,7 +660,7 @@ async fn verify_id_token(
         validator: issuer.issuer_validator(),
         client_id: &client.client_id,
         now: now(),
-        leeway: jwt::LEEWAY,
+        leeway: issuer.clock_skew(),
         require_iat: false,
     }
     .check(&claims)?;

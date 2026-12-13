@@ -2,7 +2,7 @@
 
 An OpenID Connect client for [Laravel for Rust](https://laravel.com/rust/docs). Each provider you name is configured from its issuer's discovery document, and its logins are checked the way OpenID Connect asks.
 
-- Discovery from `{base_url}/.well-known/openid-configuration`, refreshed hourly
+- Discovery from `{base_url}/.well-known/openid-configuration`, cached with the keys for an hour
 - The authorization code flow with `state`, PKCE (`S256`), and a `nonce`, kept in the session
 - ID tokens verified against the provider's JWKS (RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA), with keys fetched again when the provider rotates them
 - ID token checks: `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `nonce`, `at_hash`, and `sub`
@@ -46,6 +46,8 @@ ACME_USER_INFO=                        # merge the user info claims: true always
 ACME_JWT_ALGORITHM=RS256,ES256         # pin the signing algorithms
 ACME_JWT_PUBLIC_KEY=                   # a PEM key or certificate to use instead of the JWKS
 ACME_POST_LOGOUT_REDIRECT_URI=/        # where the provider sends users after logout
+ACME_CACHE_TTL=3600                    # seconds the discovery document and keys are kept
+ACME_CLOCK_SKEW=0                      # seconds the provider's clock may drift, for exp, nbf, and iat
 ACME_REDIRECT_URI=/auth/acme/callback  # social login's callback, if it differs
 ```
 
@@ -81,7 +83,7 @@ STAFF_CLIENT_SECRET=
 
 Entra's multi-tenant discovery document names its issuer `https://login.microsoftonline.com/{tenantid}/v2.0`, and `EntraIssuerValidator` puts the token's `tid` in the placeholder before comparing. Entra's `email` claim is a directory attribute any tenant's admin can set to any address (the nOAuth takeover), so the email comes from `preferred_username`, a UPN whose domain the tenant verified, and only when it holds an `@`. Set `ENTRA_EMAIL_CLAIMS=preferred_username,email` to fall back to `email` if you trust your directory, and key accounts on `id` either way.
 
-Telegram's `id` is the numeric user ID bots and Mini Apps know; the opaque `sub` stays in `raw`. It comes with the `profile` scope, which is always asked for, and only in tokens signed with RS256 or ES256, so keep the bot's signing algorithm at one of those. A login without it fails. Telegram's ID tokens are valid for 30 seconds, so keep the server's clock in sync.
+Telegram's `id` is the numeric user ID bots and Mini Apps know; the opaque `sub` stays in `raw`. It comes with the `profile` scope, which is always asked for, and only in tokens signed with RS256 or ES256, so keep the bot's signing algorithm at one of those. A login without it fails. Telegram's ID tokens are valid for 30 seconds, so keep the server's clock in sync or set `{PROVIDER}_CLOCK_SKEW`.
 
 ### Your own providers
 
