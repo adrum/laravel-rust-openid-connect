@@ -150,11 +150,12 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// Fails with [`social::Error::Provider`] when the issuer can't be reached or its document
-    /// can't be read. The document's `issuer` may differ from the URL, such as Entra's
+    /// Fails with [`social::Error::Provider`] when the URL isn't `https`, or the issuer can't be
+    /// reached or its document can't be read. The document's `issuer` may differ from the URL, such as Entra's
     /// `{tenantid}` template or Auth0's trailing slash: it's what tokens' `iss` must match, unless
     /// `{PROVIDER}_ISSUER` names another.
     pub async fn discover(&self) -> Result<Arc<Metadata>, social::Error> {
+        secure(&self.url).map_err(|problem| self.error(problem))?;
         let url = format!("{}/.well-known/openid-configuration", self.url.trim_end_matches('/'));
         let metadata: Metadata = self
             .http
@@ -268,6 +269,29 @@ impl Issuer {
     }
 }
 
+/// Checks that the base URL uses `https`. Every endpoint comes from it, so a plaintext issuer would
+/// expose discovery, the keys, and the token exchange to tampering. Loopback hosts may use `http`,
+/// so local development works.
+fn secure(url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|error| format!("the base URL `{url}` is invalid: {error}"))?;
+    let loopback = match parsed.host() {
+        Some(url::Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        scheme => Err(format!(
+            "the base URL must use https, not {scheme}; only loopback hosts may use http"
+        )),
+    }
+}
+
 /// Whether one of the keys that fit the token verifies its signature.
 fn verified_by(jws: &Jws<'_>, keys: &JwkSet) -> bool {
     let candidates = keys.candidates(jws.header.kid.as_deref(), &jws.header.alg);
@@ -332,4 +356,23 @@ pub(crate) async fn refresh(issuers: laravel::container::Inject<Issuers>) -> lar
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_base_url_must_use_https_except_on_loopback_hosts() {
+        assert!(secure("https://id.example.com").is_ok());
+        assert!(secure("http://localhost:8080/realms/dev").is_ok());
+        assert!(secure("http://keycloak.localhost").is_ok());
+        assert!(secure("http://127.0.0.1:9000").is_ok());
+        assert!(secure("http://[::1]:9000").is_ok());
+
+        assert!(secure("http://id.example.com").unwrap_err().contains("https"));
+        assert!(secure("http://localhost.example.com").is_err());
+        assert!(secure("ftp://localhost").is_err());
+        assert!(secure("id.example.com").is_err());
+    }
 }

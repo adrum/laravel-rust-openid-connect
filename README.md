@@ -47,7 +47,7 @@ ACME_POST_LOGOUT_REDIRECT_URI=/        # where the provider sends users after lo
 ACME_REDIRECT_URI=/auth/acme/callback  # social login's callback, if it differs
 ```
 
-Discovery reads `{BASE_URL}/.well-known/openid-configuration`, and tokens must name the document's `issuer`, which may differ from the URL, unless `{PROVIDER}_ISSUER` names another. `{PROVIDER}_ISSUER` used to name the discovery base, and set alone, it still does. Register `https://your-app.test/auth/acme/callback` as the client's redirect URI with the provider.
+Discovery reads `{BASE_URL}/.well-known/openid-configuration`, which must use `https` unless its host is `localhost`, `*.localhost`, or a loopback address, and tokens must name the document's `issuer`, which may differ from the URL, unless `{PROVIDER}_ISSUER` names another. `{PROVIDER}_ISSUER` used to name the discovery base, and set alone, it still does. Register `https://your-app.test/auth/acme/callback` as the client's redirect URI with the provider.
 
 You can also add providers in code:
 

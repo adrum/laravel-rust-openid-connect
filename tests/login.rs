@@ -341,3 +341,20 @@ async fn the_issuer_setting_overrides_the_expected_iss(app: Application) {
     let message = refused(&app, |_| {}).await;
     assert!(message.contains("tenant.example.test"), "{message}");
 }
+
+fn over_http() -> Application {
+    common::configure()
+        .with_envs([("ACME_BASE_URL", "http://id.example.test")])
+        .create()
+}
+
+#[laravel::test(app = over_http)]
+async fn a_plaintext_issuer_is_refused(app: Application) {
+    let provider = FakeProvider::new();
+
+    let response = app.get("/oidc/acme/redirect").await;
+
+    response.assert_status(502);
+    assert!(response.text().contains("must use https"));
+    provider.http.assert_nothing_sent();
+}
