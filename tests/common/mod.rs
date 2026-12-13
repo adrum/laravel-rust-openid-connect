@@ -41,6 +41,8 @@ pub fn configure() -> ApplicationBuilder {
                 route.get("/oidc/{provider}/callback", oidc_callback);
                 route.post("/logout", logout);
                 route.get("/goodbye", goodbye);
+                route.get("/lenient/{provider}/redirect", oidc_redirect);
+                route.get("/lenient/{provider}/callback", lenient_callback);
                 route.get("/stateless/{provider}/redirect", stateless_redirect);
                 route.get("/stateless/{provider}/callback", stateless_callback);
             });
@@ -103,6 +105,14 @@ async fn oidc_callback(Params(provider): Params<Provider>, request: Request) -> 
         "token_response": user.token_response,
         "raw": user.raw,
     })))
+}
+
+async fn lenient_callback(Params(provider): Params<Provider>, request: Request) -> laravel::Result<Json<Value>> {
+    let user = laravel_openid_connect::connection(provider)
+        .validate_issuer_using(|_expected: &str, claims: &Value| claims["iss"] == "https://tenant.example.test")
+        .user(&request)
+        .await?;
+    Ok(Json(json!({ "id": user.id })))
 }
 
 async fn stateless_redirect(Params(provider): Params<Provider>, request: Request) -> laravel::Result<Redirect> {

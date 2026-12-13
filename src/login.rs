@@ -2,6 +2,7 @@
 //! itself so it can check the ID token the way OpenID Connect Core 3.1.3.7 asks.
 
 use std::fmt;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -14,6 +15,7 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use url::Url;
 
+use crate::IssuerValidator;
 use crate::discovery::{Issuer, Metadata, issuer};
 use crate::driver::now;
 use crate::jwt::{self, ClaimsCheck, Jws};
@@ -74,6 +76,7 @@ pub fn connection(provider: impl Into<Provider>) -> Connection {
         stateless: false,
         pkce: true,
         nonce: true,
+        issuer_validator: None,
     }
 }
 
@@ -106,6 +109,7 @@ pub struct Connection {
     stateless: bool,
     pkce: bool,
     nonce: bool,
+    issuer_validator: Option<Arc<dyn IssuerValidator>>,
 }
 
 impl Connection {
@@ -141,6 +145,20 @@ impl Connection {
     /// [`without_pkce`](Self::without_pkce) too. Call it on both the redirect and the callback.
     pub fn stateless(mut self) -> Self {
         self.stateless = true;
+        self
+    }
+
+    /// Compares the ID token's `iss` with the expected issuer this way for this login, instead of
+    /// the provider's [`issuer_validator`](crate::ProviderConfig::issuer_validator). Closures work:
+    ///
+    /// ```ignore
+    /// laravel_openid_connect::connection("acme")
+    ///     .validate_issuer_using(|expected: &str, claims: &serde_json::Value| claims["iss"] == expected)
+    ///     .user(&request)
+    ///     .await?;
+    /// ```
+    pub fn validate_issuer_using(mut self, validator: impl IssuerValidator) -> Self {
+        self.issuer_validator = Some(Arc::new(validator));
         self
     }
 
@@ -185,7 +203,7 @@ impl Connection {
         revoke(&issuer, configured(&issuer)?, token, hint).await
     }
 
-    async fn issuer(&self) -> Result<std::sync::Arc<Issuer>, social::Error> {
+    async fn issuer(&self) -> Result<Arc<Issuer>, social::Error> {
         issuer(self.provider.clone())
             .await
             .map_err(|_| social::Error::UnknownProvider(self.provider.clone()))
@@ -337,7 +355,11 @@ impl Connection {
         } else {
             None
         };
-        let claims = verify_id_token(&issuer, &metadata, client, &id_token, &access_token, nonce)
+        let validator = self
+            .issuer_validator
+            .as_deref()
+            .unwrap_or_else(|| issuer.issuer_validator());
+        let claims = verify_id_token(&issuer, &metadata, client, &id_token, &access_token, nonce, validator)
             .await
             .map_err(|problem| issuer.error(format!("the ID token {problem}")))?;
 
@@ -641,6 +663,7 @@ async fn verify_id_token(
     id_token: &str,
     access_token: &str,
     expected_nonce: Option<&str>,
+    validator: &dyn IssuerValidator,
 ) -> Result<Value, String> {
     let jws = if issuer.settings().verify_jwt.unwrap_or(true) {
         issuer.verify(id_token).await?
@@ -657,7 +680,7 @@ async fn verify_id_token(
     }
     ClaimsCheck {
         issuer: issuer.expected_issuer(metadata),
-        validator: issuer.issuer_validator(),
+        validator,
         client_id: &client.client_id,
         now: now(),
         leeway: issuer.clock_skew(),

@@ -113,7 +113,7 @@ Application::configure()
     })
 ```
 
-A provider whose issuer a strict comparison can't match takes an `IssuerValidator` in `ProviderConfig::issuer_validator`, which a kind's `config_defaults` may set too. It gets every claim, and closures work:
+A provider whose issuer a strict comparison can't match takes an `IssuerValidator` in `ProviderConfig::issuer_validator`, which a kind's `config_defaults` may set too, and one login can use its own with `connection(..).validate_issuer_using(..)`. It gets every claim, and closures work:
 
 ```rust
 provider.issuer_validator = Some(Arc::new(|_expected: &str, claims: &Value| {

@@ -618,3 +618,12 @@ async fn a_public_client_logs_in_with_pkce_alone(app: Application) {
             && request.header("authorization").is_none()
     });
 }
+
+#[laravel::test(app = common::create)]
+async fn a_login_can_compare_the_issuer_its_own_way(app: Application) {
+    let provider = FakeProvider::new();
+    provider.change(|idp| idp.claims["iss"] = json!("https://tenant.example.test"));
+
+    provider.log_in_at(&app, "lenient").await.assert_ok();
+    provider.log_in(&app).await.assert_status(502);
+}
