@@ -1,7 +1,6 @@
 //! Logging in: the authorization code flow with `state`, PKCE, and a `nonce`, run by the package
 //! itself so it can check the ID token the way OpenID Connect Core 3.1.3.7 asks.
 
-use std::collections::HashMap;
 use std::fmt;
 
 use base64::Engine as _;
@@ -216,10 +215,7 @@ impl Connection {
             .map_err(|_| issuer.error("the login needs a session: use it in routes of the `web` group"))?;
 
         let pending: Option<PendingLogin> = session.pull(&pending_key(&self.provider));
-        let query: HashMap<String, String> =
-            url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-                .into_owned()
-                .collect();
+        let query = crate::query(request);
         if let Some(error) = query.get("error") {
             if error == "access_denied" {
                 return Err(social::Error::Denied);

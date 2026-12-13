@@ -50,6 +50,30 @@ async fn logging_out_sends_the_logins_id_token_once(app: Application) {
     assert_eq!(query(&second).get("id_token_hint"), None);
 }
 
+#[laravel::test(app = common::create)]
+async fn the_logout_state_comes_back_once(app: Application) {
+    let _provider = provider(id_token_claims(), json!({}));
+    let logout = app.post("/logout").await;
+    let state = query(&logout)["state"].clone();
+    assert_eq!(state.len(), 40);
+
+    let forged = app.get("/goodbye?state=forged").with_cookies_from(&logout).await;
+    assert_eq!(forged.json()["valid"], false);
+
+    let logout = app.post("/logout").await;
+    let state = query(&logout)["state"].clone();
+    let back = app
+        .get(format!("/goodbye?state={state}"))
+        .with_cookies_from(&logout)
+        .await;
+    assert_eq!(back.json()["valid"], true);
+    let replayed = app
+        .get(format!("/goodbye?state={state}"))
+        .with_cookies_from(&back)
+        .await;
+    assert_eq!(replayed.json()["valid"], false);
+}
+
 fn query(response: &laravel::testing::TestResponse) -> std::collections::HashMap<String, String> {
     Url::parse(response.header("location").unwrap())
         .unwrap()

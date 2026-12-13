@@ -40,6 +40,7 @@ pub fn configure() -> ApplicationBuilder {
                 route.get("/oidc/{provider}/redirect", oidc_redirect);
                 route.get("/oidc/{provider}/callback", oidc_callback);
                 route.post("/logout", logout);
+                route.get("/goodbye", goodbye);
             });
         })
 }
@@ -102,6 +103,10 @@ async fn logout(request: Request) -> laravel::Result<Redirect> {
         .return_to("/goodbye")
         .redirect(&request)
         .await
+}
+
+async fn goodbye(request: Request) -> Json<Value> {
+    Json(json!({ "valid": laravel_openid_connect::validate_logout_state(&request) }))
 }
 
 pub fn discovery() -> Value {

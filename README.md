@@ -123,7 +123,20 @@ pub async fn destroy(auth: Auth<User>, request: Request) -> laravel::Result<Redi
 }
 ```
 
-`.id_token_hint(..)` sends another ID token, such as one you stored to log out from elsewhere. A provider without an end session endpoint sends the browser straight to `return_to`, or `/`.
+`.id_token_hint(..)` sends another ID token, such as one you stored to log out from elsewhere, and `.with(..)` adds parameters such as `logout_hint`. A provider without an end session endpoint sends the browser straight to `return_to`, or `/`.
+
+The logout also sends a random `state` and keeps it in the session. To log the user out of your app only once the provider has, return the logout's redirect alone, then check the state on the `return_to` route. It works once, so a replayed redirect fails:
+
+```rust
+pub async fn logged_out(auth: Auth<User>, request: Request) -> laravel::Result<Redirect> {
+    laravel::abort_unless(laravel_openid_connect::validate_logout_state(&request), 403)?;
+    auth.logout().await?;
+
+    Ok(Redirect::to("/"))
+}
+```
+
+Logging out of your app first empties the session, and the state with it.
 
 Inertia visits get a `409` with `X-Inertia-Location`, so the browser leaves with a full page load.
 

@@ -7,6 +7,7 @@ use laravel::event::Event;
 use laravel::http::{Redirect, Request};
 use laravel::prelude::*;
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq as _;
 use url::Url;
 
 use crate::discovery::issuer;
@@ -39,6 +40,38 @@ pub fn logout(provider: impl Into<Provider>) -> PendingLogout {
         return_to: None,
         id_token_hint: None,
         state: None,
+        parameters: Vec::new(),
+    }
+}
+
+/// Where the session keeps the `state` of the last logout, for [`validate_logout_state`].
+const STATE_KEY: &str = "openid-connect.logout_state";
+
+/// Whether the request, on the route the provider sends the browser to after a [`logout`], carries
+/// the `state` that logout sent. The session forgets the state, so it works once and a replayed
+/// redirect fails:
+///
+/// ```ignore
+/// pub async fn logged_out(auth: Auth<User>, request: Request) -> laravel::Result<Redirect> {
+///     laravel::abort_unless(laravel_openid_connect::validate_logout_state(&request), 403)?;
+///     auth.logout().await?;
+///
+///     Ok(Redirect::to("/"))
+/// }
+/// ```
+#[must_use]
+pub fn validate_logout_state(request: &Request) -> bool {
+    let Ok(session) = request.session() else {
+        return false;
+    };
+    let expected: Option<String> = session.pull(STATE_KEY);
+    let returned = crate::query(request).remove("state");
+
+    match (expected, returned) {
+        (Some(expected), Some(returned)) if !expected.is_empty() => {
+            expected.as_bytes().ct_eq(returned.as_bytes()).into()
+        }
+        _ => false,
     }
 }
 
@@ -50,6 +83,7 @@ pub struct PendingLogout {
     return_to: Option<String>,
     id_token_hint: Option<String>,
     state: Option<String>,
+    parameters: Vec<(String, String)>,
 }
 
 impl PendingLogout {
@@ -69,9 +103,16 @@ impl PendingLogout {
         self
     }
 
-    /// A value the provider passes back to the `return_to` URL.
+    /// The `state` the provider passes back to the `return_to` URL, instead of a random one.
     pub fn state(mut self, state: impl Into<String>) -> Self {
         self.state = Some(state.into());
+        self
+    }
+
+    /// Adds parameters to the end session URL, such as `logout_hint` or `ui_locales`.
+    pub fn with<K: Into<String>, V: Into<String>>(mut self, parameters: impl IntoIterator<Item = (K, V)>) -> Self {
+        self.parameters
+            .extend(parameters.into_iter().map(|(name, value)| (name.into(), value.into())));
         self
     }
 
@@ -87,6 +128,12 @@ impl PendingLogout {
         let issuer = issuer(self.provider.clone()).await?;
         let metadata = issuer.ensure().await?;
         let hint = self.id_token_hint.or_else(|| session_id_token(request, &self.provider));
+        // The state is sent only when the session can keep it for `validate_logout_state`...
+        let state = request.session().ok().map(|session| {
+            let state = self.state.clone().unwrap_or_else(|| laravel::str::random(40));
+            session.put(STATE_KEY, &state);
+            state
+        });
         let config = laravel::config();
         let return_to = self
             .return_to
@@ -115,9 +162,10 @@ impl PendingLogout {
             if let Some(return_to) = &return_to {
                 query.append_pair("post_logout_redirect_uri", return_to);
             }
-            if let Some(state) = &self.state {
+            if let Some(state) = state.as_ref().or(self.state.as_ref()) {
                 query.append_pair("state", state);
             }
+            query.extend_pairs(&self.parameters);
         }
 
         Ok(crate::leave_for(request, url.into()))

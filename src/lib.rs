@@ -39,7 +39,7 @@ mod provider;
 pub use config::{OpenIdConnectConfig, ProviderConfig};
 pub use discovery::{Issuer, Issuers, Metadata, issuer};
 pub use login::{Connection, User, connection, redirect, user};
-pub use logout::{BackchannelLogout, PendingLogout, backchannel, logout};
+pub use logout::{BackchannelLogout, PendingLogout, backchannel, logout, validate_logout_state};
 pub use provider::OpenIdConnect;
 
 /// A redirect that leaves the application. An Inertia visit fetches responses in the background
@@ -52,4 +52,11 @@ pub(crate) fn leave_for(request: &laravel::http::Request, url: String) -> larave
     }
 
     laravel::http::Redirect::to(url)
+}
+
+/// The request's query parameters.
+pub(crate) fn query(request: &laravel::http::Request) -> std::collections::HashMap<String, String> {
+    url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+        .into_owned()
+        .collect()
 }
