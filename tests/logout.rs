@@ -198,3 +198,25 @@ async fn logout_tokens_are_verified_even_without_jwt_verification(app: Applicati
         .await
         .assert_status(400);
 }
+
+fn without_replay_protection() -> Application {
+    common::configure()
+        .with_envs([("ACME_LOGOUT_TOKEN_REPLAY_TTL", "0")])
+        .create()
+}
+
+#[laravel::test(app = without_replay_protection)]
+async fn the_replay_check_can_be_left_to_the_app(app: Application) {
+    let _provider = provider(id_token_claims(), json!({}));
+    let events = event::fake();
+    let token = signed_jwt(&logout_claims());
+
+    for _ in 0..2 {
+        app.post("/auth/acme/backchannel-logout")
+            .form([("logout_token", &token)])
+            .await
+            .assert_ok();
+    }
+
+    events.assert_dispatched_times::<BackchannelLogout>(2);
+}

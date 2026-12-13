@@ -267,7 +267,7 @@ pub async fn end_sessions(logout: Event<BackchannelLogout>) -> laravel::Result<(
 }
 ```
 
-The replay check stores each token's `jti` in the cache, so use a shared store such as Redis or the database when you run more than one process.
+The replay check stores each token's `jti` in the cache until the token expires, plus the clock skew and a minute, so use a shared store such as Redis or the database when you run more than one process. `{PROVIDER}_LOGOUT_TOKEN_REPLAY_TTL` sets how many seconds instead, and `0` turns the check off for apps that handle replays themselves.
 
 ## Limitations
 

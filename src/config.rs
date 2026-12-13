@@ -115,6 +115,11 @@ pub struct ProviderConfig {
     /// login, `Some(false)` never, and `None` when the ID token has no email. Read from
     /// `{PROVIDER}_USER_INFO`.
     pub user_info: Option<bool>,
+    /// How many seconds a back-channel logout token's `jti` is remembered, so the token can't be
+    /// replayed. When `None`, until the token expires, plus the clock skew and a minute; `0` turns
+    /// the check off, for applications that handle replays themselves. Read from
+    /// `{PROVIDER}_LOGOUT_TOKEN_REPLAY_TTL`.
+    pub logout_token_replay_ttl: Option<u64>,
     /// Where the provider sends the browser after a [`logout`](crate::logout), unless the logout
     /// names another place. A path is relative to the application's URL. Read from
     /// `{PROVIDER}_POST_LOGOUT_REDIRECT_URI`.
@@ -174,6 +179,7 @@ impl ProviderConfig {
             require_email: self.require_email.or(defaults.require_email),
             user_info: self.user_info.or(defaults.user_info),
             post_logout_redirect_uri: self.post_logout_redirect_uri.or(defaults.post_logout_redirect_uri),
+            logout_token_replay_ttl: self.logout_token_replay_ttl.or(defaults.logout_token_replay_ttl),
         }
     }
 }
@@ -277,6 +283,7 @@ impl ProviderConfig {
             require_email: env.get(&format!("{prefix}_REQUIRE_EMAIL")),
             user_info: env.get(&format!("{prefix}_USER_INFO")),
             post_logout_redirect_uri: string("POST_LOGOUT_REDIRECT_URI"),
+            logout_token_replay_ttl: env.get(&format!("{prefix}_LOGOUT_TOKEN_REPLAY_TTL")),
         }
     }
 }
@@ -315,6 +322,7 @@ mod tests {
             ("OKTA_TOKEN_AUTH_METHOD", "client_secret_post"),
             ("OKTA_VERIFY_JWT", "false"),
             ("OKTA_USE_NONCE", "false"),
+            ("OKTA_LOGOUT_TOKEN_REPLAY_TTL", "0"),
             ("ACME_ID_TOKEN_AUTH_METHOD", "private_key_jwt"),
         ]));
 
@@ -333,6 +341,7 @@ mod tests {
         assert_eq!(okta.token_auth_method, Some(TokenAuthMethod::ClientSecretPost));
         assert_eq!((okta.verify_jwt, okta.use_nonce), (Some(false), Some(false)));
         assert_eq!((acme.verify_jwt, acme.use_nonce), (None, None));
+        assert_eq!(okta.logout_token_replay_ttl, Some(0));
         assert_eq!(acme.token_auth_method, None);
         assert_eq!(okta.all_scopes(&providers::Generic), ["openid", "email", "profile"]);
     }

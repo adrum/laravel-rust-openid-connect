@@ -267,11 +267,18 @@ async fn verify(provider: &Provider, token: &str) -> Result<BackchannelLogout, S
         return Err("names neither a user nor a session".into());
     }
     let jti = string(claims, "jti").ok_or("has no `jti`")?;
-    let first_use = laravel::cache::add(&format!("openid-connect:jti:{provider}:{jti}"), true, 10.minutes())
-        .await
-        .map_err(|error| format!("couldn't be checked for replays: {error}"))?;
-    if !first_use {
-        return Err("was already used".into());
+
+    // The `jti` is claimed last, once the token is known to be genuine, so a forged token can't
+    // use up a real one's...
+    let ttl = replay_ttl(issuer.settings().logout_token_replay_ttl, claims, now(), jwt::LEEWAY);
+    if ttl > 0 {
+        let key = format!("openid-connect:jti:{provider}:{}", digest(&jti));
+        let first_use = laravel::cache::add(&key, true, ttl.seconds())
+            .await
+            .map_err(|error| format!("couldn't be checked for replays: {error}"))?;
+        if !first_use {
+            return Err("was already used".into());
+        }
     }
 
     Ok(BackchannelLogout {
@@ -279,6 +286,26 @@ async fn verify(provider: &Provider, token: &str) -> Result<BackchannelLogout, S
         subject,
         session,
     })
+}
+
+/// How many seconds a logout token's `jti` is remembered: as configured, where `0` turns the replay
+/// check off, or else until the token expires, plus the clock skew and a minute.
+fn replay_ttl(configured: Option<u64>, claims: &Value, now: i64, leeway: i64) -> i64 {
+    if let Some(ttl) = configured {
+        return i64::try_from(ttl).unwrap_or(i64::MAX);
+    }
+    match claims.get("exp").and_then(Value::as_i64) {
+        Some(expires) => (expires - now + leeway + 60).max(60),
+        None => 900,
+    }
+}
+
+/// A short digest of a value the provider chose, for a cache key.
+fn digest(value: &str) -> String {
+    use sha2::Digest as _;
+
+    let hash = sha2::Sha256::digest(value.as_bytes());
+    hash[..16].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn string(claims: &Value, name: &str) -> Option<String> {
@@ -296,4 +323,24 @@ fn refuse(description: &str) -> Response {
         Json(json!({ "error": "invalid_request", "error_description": description })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_jti_is_remembered_until_its_token_expires_unless_configured() {
+        let claims = json!({ "exp": 1_300 });
+
+        assert_eq!(replay_ttl(None, &claims, 1_000, 0), 360);
+        assert_eq!(replay_ttl(None, &claims, 1_000, 30), 390);
+        assert_eq!(replay_ttl(None, &claims, 1_299, 0), 61);
+        assert_eq!(replay_ttl(None, &json!({ "exp": 900 }), 1_000, 0), 60);
+        assert_eq!(replay_ttl(None, &json!({}), 1_000, 0), 900);
+        assert_eq!(replay_ttl(Some(120), &claims, 1_000, 0), 120);
+        assert_eq!(replay_ttl(Some(0), &claims, 1_000, 0), 0);
+    }
 }
