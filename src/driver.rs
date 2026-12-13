@@ -14,7 +14,6 @@ pub(crate) struct OpenIdDriver {
     issuer: Arc<Issuer>,
     client_id: Option<String>,
     scopes: Vec<&'static str>,
-    user_info: bool,
 }
 
 impl OpenIdDriver {
@@ -25,7 +24,6 @@ impl OpenIdDriver {
                 .client(issuer.provider().as_str())
                 .map(|client| client.client_id.clone()),
             scopes: issuer.scopes().into_iter().map(intern).collect(),
-            user_info: issuer.user_info(),
             issuer,
         }
     }
@@ -86,7 +84,7 @@ impl Driver for OpenIdDriver {
             .ok_or_else(|| self.issuer.error("the ID token has no `sub`"))?
             .to_owned();
 
-        if self.user_info
+        if self.issuer.wants_user_info(&claims)
             && let Some(url) = &metadata.userinfo_endpoint
         {
             let info = tokens.user_info(url).await?;
@@ -96,14 +94,16 @@ impl Driver for OpenIdDriver {
             crate::login::merge_user_info(&mut claims, info.raw);
         }
 
+        let email = self.issuer.email(&claims);
+        if email.is_none() && self.issuer.requires_email() {
+            return Err(self.issuer.error("sent no email for the user"));
+        }
+
         Ok(Profile {
             id: subject,
             name: string(&claims, "name"),
-            nickname: string(&claims, "preferred_username"),
-            email: string(&claims, "email").map(|address| Email {
-                address,
-                verified: claims.get("email_verified") == Some(&Value::Bool(true)),
-            }),
+            nickname: string(&claims, "nickname"),
+            email: email.map(|(address, verified)| Email { address, verified }),
             avatar: string(&claims, "picture"),
             raw: claims,
         })

@@ -9,6 +9,7 @@ use laravel::auth::social::{self, Provider};
 use laravel::config::social::Credentials;
 use laravel::http::client::{Client, reqwest};
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::config::ProviderConfig;
 use crate::driver::now;
@@ -116,9 +117,32 @@ impl Issuer {
         self.settings.all_scopes()
     }
 
-    /// Whether a login merges the user info endpoint's claims.
-    pub(crate) fn user_info(&self) -> bool {
-        self.settings.user_info.unwrap_or(true)
+    /// Whether a login merges the user info endpoint's claims into these: on every login, never,
+    /// or, by default, when they hold no email.
+    pub(crate) fn wants_user_info(&self, claims: &Value) -> bool {
+        self.settings.user_info.unwrap_or_else(|| self.email(claims).is_none())
+    }
+
+    /// The user's email: the first of the email claims that holds one, and whether the provider
+    /// verified it, which only `email_verified` says, and only of the `email` claim.
+    pub(crate) fn email(&self, claims: &Value) -> Option<(String, bool)> {
+        let default = ["email".to_owned()];
+        let names = if self.settings.email_claims.is_empty() {
+            &default[..]
+        } else {
+            &self.settings.email_claims
+        };
+
+        names.iter().find_map(|name| {
+            let value = claims.get(name)?.as_str().filter(|value| !value.is_empty())?;
+            let verified = name == "email" && claims.get("email_verified") == Some(&Value::Bool(true));
+            Some((value.to_owned(), verified))
+        })
+    }
+
+    /// Whether a login without an email fails.
+    pub(crate) fn requires_email(&self) -> bool {
+        self.settings.require_email.unwrap_or(false)
     }
 
     /// The HTTP client that calls the provider. It follows no redirects, so the client's

@@ -31,7 +31,15 @@ async fn a_verified_login_returns_the_user_and_their_tokens(app: Application) {
         idp.claims["family_name"] = json!("Otwell");
         idp.claims["groups"] = json!(["staff"]);
         idp.claims["at_hash"] = json!(at_hash("access-token"));
-        idp.user_info = json!({ "sub": "42", "roles": ["admin"], "iss": "https://evil.example.test" });
+        // Without an email in the ID token, the user info endpoint fills it in...
+        idp.claims.as_object_mut().unwrap().remove("email");
+        idp.user_info = json!({
+            "sub": "42",
+            "email": "taylor@example.com",
+            "email_verified": true,
+            "roles": ["admin"],
+            "iss": "https://evil.example.test",
+        });
     });
 
     let response = provider.log_in(&app).await;
@@ -74,9 +82,10 @@ async fn the_code_is_exchanged_with_the_pkce_verifier_and_client_secret(app: App
             && form["client_id"] == CLIENT_ID
             && form["client_secret"] == "secret"
     });
-    provider.http.assert_sent(|request| {
-        request.url() == format!("{ISSUER}/oauth/user") && request.has_header("authorization", "Bearer access-token")
-    });
+    // The ID token has an email, so the user info endpoint isn't asked...
+    provider
+        .http
+        .assert_not_sent(|request| request.url() == format!("{ISSUER}/oauth/user"));
 }
 
 #[laravel::test(app = common::create)]
@@ -221,7 +230,11 @@ fn tampered(claims: &Value) -> String {
 
 #[laravel::test(app = common::create)]
 async fn user_info_for_another_user_is_refused(app: Application) {
-    let message = refused(&app, |idp| idp.user_info = json!({ "sub": "43" })).await;
+    let message = refused(&app, |idp| {
+        idp.claims.as_object_mut().unwrap().remove("email");
+        idp.user_info = json!({ "sub": "43", "email": "mallory@example.com" });
+    })
+    .await;
 
     assert!(message.contains("another user"), "{message}");
 }
@@ -379,4 +392,53 @@ async fn the_app_can_choose_the_token_auth_method(app: Application) {
             && request.header("authorization").is_none()
             && request.data()["client_secret"] == "secret"
     });
+}
+
+#[laravel::test(app = common::create)]
+async fn the_user_info_is_read_with_the_access_token_when_the_id_token_has_no_email(app: Application) {
+    let provider = FakeProvider::new();
+    provider.change(|idp| drop(idp.claims.as_object_mut().unwrap().remove("email")));
+
+    let response = provider.log_in(&app).await;
+
+    response.assert_ok();
+    assert_eq!(response.json()["email"], json!(null));
+    provider.http.assert_sent(|request| {
+        request.url() == format!("{ISSUER}/oauth/user") && request.has_header("authorization", "Bearer access-token")
+    });
+}
+
+fn with_email_settings() -> Application {
+    common::configure()
+        .with_envs([
+            ("ACME_EMAIL_CLAIMS", "upn, email"),
+            ("ACME_REQUIRE_EMAIL", "true"),
+            ("ACME_USER_INFO", "true"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = with_email_settings)]
+async fn the_email_comes_from_the_first_email_claim_that_holds_one(app: Application) {
+    let provider = FakeProvider::new();
+    provider.change(|idp| idp.claims["upn"] = json!("taylor@corp.example.test"));
+
+    let response = provider.log_in(&app).await;
+
+    response.assert_ok();
+    let user = response.json();
+    assert_eq!(user["email"], "taylor@corp.example.test");
+    // Only the `email` claim's address is verified by `email_verified`...
+    assert_eq!(user["email_verified"], false);
+    // `{PROVIDER}_USER_INFO=true` reads the user info on every login...
+    provider
+        .http
+        .assert_sent(|request| request.url() == format!("{ISSUER}/oauth/user"));
+}
+
+#[laravel::test(app = with_email_settings)]
+async fn a_login_without_an_email_fails_when_one_is_required(app: Application) {
+    let message = refused(&app, |idp| drop(idp.claims.as_object_mut().unwrap().remove("email"))).await;
+
+    assert!(message.contains("no email"), "{message}");
 }

@@ -59,12 +59,15 @@ async fn a_login_before_discovery_fails_and_discovers_for_the_next_attempt(app: 
 
 #[laravel::test(app = common::create)]
 async fn the_profile_combines_the_id_token_with_the_user_info(app: Application) {
+    // Without an email in the ID token, the user info endpoint fills it in...
+    let mut claims = id_token_claims();
+    claims.as_object_mut().unwrap().remove("email");
     let provider = provider(
-        id_token_claims(),
+        claims,
         json!({
             "sub": "42",
             "name": "Taylor Otwell",
-            "preferred_username": "taylor",
+            "nickname": "taylor",
             "picture": "https://id.example.test/taylor.png",
             "email": "taylor@example.com",
             "email_verified": true,
@@ -121,10 +124,9 @@ async fn an_expired_id_token_is_refused(app: Application) {
 
 #[laravel::test(app = common::create)]
 async fn user_info_for_another_user_is_refused(app: Application) {
-    let _provider = provider(
-        id_token_claims(),
-        json!({ "sub": "43", "email": "mallory@example.com" }),
-    );
+    let mut claims = id_token_claims();
+    claims.as_object_mut().unwrap().remove("email");
+    let _provider = provider(claims, json!({ "sub": "43", "email": "mallory@example.com" }));
 
     log_in(&app).await.assert_status(502);
 }

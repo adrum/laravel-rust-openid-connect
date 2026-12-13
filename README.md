@@ -6,7 +6,7 @@ An OpenID Connect client for [Laravel for Rust](https://laravel.com/rust/docs). 
 - The authorization code flow with `state`, PKCE (`S256`), and a `nonce`, kept in the session
 - ID tokens verified against the provider's JWKS (RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA), with keys fetched again when the provider rotates them
 - ID token checks: `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `nonce`, `at_hash`, and `sub`
-- User info claims merged into the profile when their `sub` matches the ID token
+- User info claims merged in when the ID token has no email, once their `sub` matches the ID token
 - Each provider also registered with [social login](https://laravel.com/rust/docs/social-login), for apps that only need sign-in
 - RP-initiated logout through the provider's end session endpoint
 - Back-channel logout with signed logout tokens, checked for replays
@@ -40,7 +40,9 @@ ACME_CLIENT_SECRET=
 # Optional
 ACME_ISSUER=                           # the `iss` tokens must name, instead of the discovery document's
 ACME_SCOPES="openid email roles"       # replaces openid email profile; openid is always sent
-ACME_USER_INFO=true                    # merge the user info endpoint's claims
+ACME_EMAIL_CLAIMS=email                # claims the email comes from, the first that holds one
+ACME_REQUIRE_EMAIL=false               # fail logins without an email
+ACME_USER_INFO=                        # merge the user info claims: true always, false never, unset when the ID token has no email
 ACME_JWT_ALGORITHM=RS256,ES256         # pin the signing algorithms
 ACME_JWT_PUBLIC_KEY=                   # a PEM key or certificate to use instead of the JWKS
 ACME_POST_LOGOUT_REDIRECT_URI=/        # where the provider sends users after logout
@@ -86,13 +88,14 @@ pub async fn callback(Params(provider): Params<Provider>, request: Request) -> l
 `user` checks the callback's `state`, exchanges the code with the PKCE verifier, and verifies the ID token: its signature against the provider's JWKS, `iss`, `aud`, `azp`, `exp` (required), `nbf` and `iat`, the login's `nonce` (used once), `at_hash`, and `sub`. The token endpoint gets the client's credentials as `{PROVIDER}_TOKEN_AUTH_METHOD` says (`client_secret_basic` or `client_secret_post`), else with `client_secret_basic` when the provider advertises it, and in the form otherwise. Basic credentials are form-encoded first (RFC 6749 2.3.1), so any secret works. The user has:
 
 - `id`: the user's `sub`
-- `email`, `email_verified`, and `verified_email()`, the address only when the provider sent `email_verified: true`
+- `email`, from the first of `{PROVIDER}_EMAIL_CLAIMS` that holds one (`email` by default), or `None` when the provider didn't grant it, unless `{PROVIDER}_REQUIRE_EMAIL` fails the login instead
+- `email_verified` and `verified_email()`, the address only when it came from the `email` claim with `email_verified: true`
 - `name`, `nickname`, `given_name`, `family_name`, `avatar` (`picture`), `idp`, `role`, and `groups`
 - `raw`: the ID token's claims together with the user info claims, such as a custom `roles` claim. The user info endpoint never replaces the ID token's own claims (`iss`, `sub`, `aud`, `exp`, `nonce`, `sid` and so on).
 - `token`: the access and refresh tokens, and `approved_scopes()`
 - `id_token`, `sid`, and `token_response`, the token endpoint's whole response
 
-Look users up by `provider` and `id`, and link existing accounts only through `verified_email()`. `social::User::from(user)` turns it into social login's profile.
+When the ID token has no email, the user info endpoint is read with the access token in the `Authorization` header and merged in, once its `sub` matches. Look users up by `provider` and `id`, and link existing accounts only through `verified_email()`. `social::User::from(user)` turns it into social login's profile.
 
 `connection` asks for more scopes or adds parameters:
 

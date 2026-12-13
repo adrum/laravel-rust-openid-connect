@@ -243,7 +243,7 @@ impl Connection {
             .map_err(|problem| issuer.error(format!("the ID token {problem}")))?;
 
         let mut raw = claims.clone();
-        if issuer.user_info()
+        if issuer.wants_user_info(&claims)
             && let Some(endpoint) = &metadata.userinfo_endpoint
             && !access_token.is_empty()
         {
@@ -253,8 +253,12 @@ impl Connection {
             }
             merge_user_info(&mut raw, info);
         }
+        let email = issuer.email(&raw);
+        if email.is_none() && issuer.requires_email() {
+            return Err(issuer.error("sent no email for the user"));
+        }
 
-        let user = User::map(self.provider.clone(), raw, &response, id_token);
+        let user = User::map(self.provider.clone(), raw, email, &response, id_token);
         session.put(
             LOGIN_KEY,
             SessionLogin {
@@ -564,9 +568,10 @@ pub struct User {
     pub provider: Provider,
     /// The user's `sub`, which never changes. Look users up by this ID together with `provider`.
     pub id: String,
-    /// The `email` claim.
+    /// The user's email, from the first of the provider's email claims that holds one, `email`
+    /// unless configured. It may be missing when the provider didn't grant the `email` scope.
     pub email: Option<String>,
-    /// Whether the provider sent `email_verified: true`.
+    /// Whether the email came from the `email` claim with `email_verified: true`.
     pub email_verified: bool,
     /// The `name` claim.
     pub name: Option<String>,
@@ -598,14 +603,20 @@ pub struct User {
 }
 
 impl User {
-    fn map(provider: Provider, raw: Value, response: &TokenResponse, id_token: String) -> Self {
+    fn map(
+        provider: Provider,
+        raw: Value,
+        email: Option<(String, bool)>,
+        response: &TokenResponse,
+        id_token: String,
+    ) -> Self {
         let string = |name: &str| raw.get(name).and_then(Value::as_str).map(str::to_owned);
         let value = |name: &str| raw.get(name).filter(|value| !value.is_null()).cloned();
 
         Self {
             id: string("sub").unwrap_or_default(),
-            email: string("email").filter(|email| !email.is_empty()),
-            email_verified: raw.get("email_verified") == Some(&Value::Bool(true)),
+            email_verified: email.as_ref().is_some_and(|(_, verified)| *verified),
+            email: email.map(|(address, _)| address),
             name: string("name"),
             nickname: string("nickname"),
             given_name: string("given_name"),

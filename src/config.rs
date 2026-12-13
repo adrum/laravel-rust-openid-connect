@@ -61,8 +61,15 @@ pub struct ProviderConfig {
     /// the provider advertises it, and otherwise `client_secret_post`. Read from
     /// `{PROVIDER}_TOKEN_AUTH_METHOD`.
     pub token_auth_method: Option<TokenAuthMethod>,
-    /// Whether to add the user info endpoint's claims to the profile. Read from
-    /// `{PROVIDER}_USER_INFO`, on unless set to `false`.
+    /// The claims the user's email comes from, the first that holds one winning. When empty,
+    /// `email`. Read from `{PROVIDER}_EMAIL_CLAIMS`, separated by whitespace or commas.
+    pub email_claims: Vec<String>,
+    /// Whether a login without an email fails. Read from `{PROVIDER}_REQUIRE_EMAIL`, off by
+    /// default.
+    pub require_email: Option<bool>,
+    /// Whether to merge the user info endpoint's claims into the ID token's: `Some(true)` on every
+    /// login, `Some(false)` never, and `None` when the ID token has no email. Read from
+    /// `{PROVIDER}_USER_INFO`.
     pub user_info: Option<bool>,
     /// Where the provider sends the browser after a [`logout`](crate::logout), unless the logout
     /// names another place. A path is relative to the application's URL. Read from
@@ -166,6 +173,8 @@ impl ProviderConfig {
                 }
                 parsed
             }),
+            email_claims: list("EMAIL_CLAIMS"),
+            require_email: env.get(&format!("{prefix}_REQUIRE_EMAIL")),
             user_info: env.get(&format!("{prefix}_USER_INFO")),
             post_logout_redirect_uri: string("POST_LOGOUT_REDIRECT_URI"),
         }
@@ -198,6 +207,8 @@ mod tests {
             ("ACME_ID_ISSUER", "https://issuer.example.com"),
             ("ACME_ID_SCOPES", "email roles,\topenid"),
             ("ACME_ID_POST_LOGOUT_REDIRECT_URI", "/goodbye"),
+            ("ACME_ID_EMAIL_CLAIMS", "upn email"),
+            ("ACME_ID_REQUIRE_EMAIL", "true"),
             ("OKTA_BASE_URL", "https://example.okta.com"),
             ("OKTA_USER_INFO", "false"),
             ("OKTA_JWT_ALGORITHM", "RS256, ES256"),
@@ -211,6 +222,8 @@ mod tests {
         assert_eq!(acme.all_scopes(), ["openid", "email", "roles"]);
         assert_eq!(acme.post_logout_redirect_uri.as_deref(), Some("/goodbye"));
         assert_eq!(acme.user_info, None);
+        assert_eq!(acme.email_claims, ["upn", "email"]);
+        assert_eq!(acme.require_email, Some(true));
         let okta = &config.providers["okta"];
         assert_eq!(okta.user_info, Some(false));
         assert_eq!(okta.jwt_algorithm, ["RS256", "ES256"]);
