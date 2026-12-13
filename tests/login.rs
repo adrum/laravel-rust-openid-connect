@@ -592,3 +592,29 @@ async fn calls_to_the_provider_take_its_timeouts_and_proxy(app: Application) {
 
     provider.log_in(&app).await.assert_ok();
 }
+
+fn public_client() -> Application {
+    common::configure()
+        .with_envs([
+            ("ACME_CLIENT_SECRET", ""),
+            ("ACME_REDIRECT_URI", "/login/acme/callback"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = public_client)]
+async fn a_public_client_logs_in_with_pkce_alone(app: Application) {
+    let provider = FakeProvider::new();
+
+    let (query, _) = provider.authorize(&app).await;
+    assert_eq!(query["redirect_uri"], "https://app.example.test/login/acme/callback");
+    provider.log_in(&app).await.assert_ok();
+
+    provider.http.assert_sent(|request| {
+        let form = request.data();
+        request.url().ends_with("/oauth/token")
+            && form["client_id"] == CLIENT_ID
+            && form.get("client_secret").is_none()
+            && request.header("authorization").is_none()
+    });
+}

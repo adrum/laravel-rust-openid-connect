@@ -134,7 +134,6 @@ impl PendingLogout {
             session.put(STATE_KEY, &state);
             state
         });
-        let config = laravel::config();
         let return_to = self
             .return_to
             .or_else(|| issuer.settings().post_logout_redirect_uri.clone())
@@ -147,7 +146,7 @@ impl PendingLogout {
             Url::parse(endpoint).map_err(|error| issuer.error(format!("invalid end session endpoint: {error}")))?;
         {
             let mut query = url.query_pairs_mut();
-            if let Some(client) = config.social.client(self.provider.as_str()) {
+            if let Some(client) = issuer.client() {
                 query.append_pair("client_id", &client.client_id);
             }
             if let Some(hint) = &hint {
@@ -261,9 +260,8 @@ async fn verify_claims(provider: &Provider, token: &str) -> Result<Value, String
         .await
         .map_err(|_| "is for an unknown provider".to_owned())?;
     let metadata = issuer.ensure().await.map_err(|error| error.to_string())?;
-    let client_id = laravel::config()
-        .social
-        .client(provider.as_str())
+    let client_id = issuer
+        .client()
         .map(|client| client.client_id.clone())
         .ok_or("is for a provider without a client ID")?;
 

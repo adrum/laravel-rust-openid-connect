@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use laravel::auth::social::{self, Driver, Profile, Tokens};
-use laravel::config::Config;
 use serde_json::Value;
 
 use crate::discovery::Issuer;
@@ -18,12 +17,9 @@ pub(crate) struct OpenIdDriver {
 }
 
 impl OpenIdDriver {
-    pub(crate) fn new(issuer: Arc<Issuer>, config: &Config) -> Self {
+    pub(crate) fn new(issuer: Arc<Issuer>) -> Self {
         Self {
-            client_id: config
-                .social
-                .client(issuer.provider().as_str())
-                .map(|client| client.client_id.clone()),
+            client_id: issuer.client().map(|client| client.client_id.clone()),
             scopes: issuer.scopes().into_iter().map(intern).collect(),
             issuer,
         }

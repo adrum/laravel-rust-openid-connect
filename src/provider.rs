@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use laravel::auth::social::Provider;
+use laravel::config::social::Credentials;
 use laravel::config::{Config, Env};
 use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
@@ -60,12 +61,11 @@ impl ServiceProvider for OpenIdConnect {
                 tracing::warn!("set {prefix}_BASE_URL to log in with the `{provider}` OpenID Connect provider");
                 continue;
             };
-            let client = app.config().social.client(provider.as_str()).cloned();
+            let client = credentials(&settings, app.config().social.client(provider.as_str()));
             let issuer = Arc::new(Issuer::new(provider.clone(), url, settings, kind, client));
             issuers.insert(provider.clone(), issuer.clone());
 
-            app.social()
-                .extend(provider, move |config| OpenIdDriver::new(issuer, config));
+            app.social().extend(provider, move |_| OpenIdDriver::new(issuer));
         }
 
         // The tick discovers each provider again once its cache TTL passes, so it runs as often as
@@ -88,4 +88,24 @@ impl ServiceProvider for OpenIdConnect {
                 .without_middleware::<PreventRequestForgery>();
         });
     }
+}
+
+/// The provider's OAuth client: its own settings, else social login's. Without a secret, it's a
+/// public client that relies on PKCE.
+fn credentials(settings: &crate::ProviderConfig, social: Option<&Credentials>) -> Option<Credentials> {
+    Some(Credentials {
+        client_id: settings
+            .client_id
+            .clone()
+            .or_else(|| social.map(|client| client.client_id.clone()))?,
+        client_secret: settings
+            .client_secret
+            .clone()
+            .or_else(|| social.map(|client| client.client_secret.clone()))
+            .unwrap_or_default(),
+        redirect: settings
+            .redirect
+            .clone()
+            .or_else(|| social.and_then(|client| client.redirect.clone())),
+    })
 }

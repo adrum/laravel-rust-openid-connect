@@ -54,7 +54,7 @@ ACME_PROXY=                            # a proxy for calls to the provider, such
 ACME_REDIRECT_URI=/auth/acme/callback  # social login's callback, if it differs
 ```
 
-Discovery reads `{BASE_URL}/.well-known/openid-configuration`, which must use `https` unless its host is `localhost`, `*.localhost`, or a loopback address, and tokens must name the document's `issuer`, which may differ from the URL, unless `{PROVIDER}_ISSUER` names another. `{PROVIDER}_ISSUER` used to name the discovery base, and set alone, it still does. Register `https://your-app.test/auth/acme/callback` as the client's redirect URI with the provider.
+Discovery reads `{BASE_URL}/.well-known/openid-configuration`, which must use `https` unless its host is `localhost`, `*.localhost`, or a loopback address, and tokens must name the document's `issuer`, which may differ from the URL, unless `{PROVIDER}_ISSUER` names another. `{PROVIDER}_ISSUER` used to name the discovery base, and set alone, it still does. `{PROVIDER}_CLIENT_ID`, `{PROVIDER}_CLIENT_SECRET`, and `{PROVIDER}_REDIRECT_URI` are social login's, and the package reads them too. Without a secret, the client is public and relies on PKCE, which only the package's own login supports. Register `https://your-app.test/auth/acme/callback` as the client's redirect URI with the provider.
 
 ## Built-in providers
 

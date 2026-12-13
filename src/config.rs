@@ -24,6 +24,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use laravel::config::Env;
@@ -56,8 +57,9 @@ impl Default for OpenIdConnectConfig {
     }
 }
 
-/// One OpenID Connect provider, a connection in socialiteproviders/openidconnect's terms.
-#[derive(Debug, Clone, Default)]
+/// One OpenID Connect provider, a connection in socialiteproviders/openidconnect's terms. The
+/// `Debug` output never includes the client secret.
+#[derive(Clone, Default)]
 pub struct ProviderConfig {
     /// The kind of provider, which derives settings from friendlier ones: `entra`, `keycloak`,
     /// `auth0`, `okta`, `google`, `telegram`, or one the application registered. When `None`, any
@@ -73,6 +75,14 @@ pub struct ProviderConfig {
     pub domain: Option<String>,
     /// Okta's custom authorization server, such as `default`. Read from `{PROVIDER}_AUTH_SERVER`.
     pub auth_server: Option<String>,
+    /// The client's ID at the provider. Read from `{PROVIDER}_CLIENT_ID`, as social login reads it.
+    pub client_id: Option<String>,
+    /// The client's secret, which a public client that relies on PKCE alone doesn't have. Read
+    /// from `{PROVIDER}_CLIENT_SECRET`.
+    pub client_secret: Option<String>,
+    /// The callback URL registered with the provider, `/auth/{provider}/callback` unless set. A
+    /// path is relative to the application's URL. Read from `{PROVIDER}_REDIRECT_URI`.
+    pub redirect: Option<String>,
     /// The issuer's URL, such as `https://id.example.com`. Discovery reads
     /// `{base_url}/.well-known/openid-configuration`. Read from `{PROVIDER}_BASE_URL`, or from a
     /// `{PROVIDER}_ISSUER` set without it, which used to name the base.
@@ -141,6 +151,41 @@ pub struct ProviderConfig {
     pub post_logout_redirect_uri: Option<String>,
 }
 
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("provider", &self.provider)
+            .field("tenant", &self.tenant)
+            .field("server_url", &self.server_url)
+            .field("realm", &self.realm)
+            .field("domain", &self.domain)
+            .field("auth_server", &self.auth_server)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &self.client_secret.as_ref().map(|_| "[redacted]"))
+            .field("redirect", &self.redirect)
+            .field("base_url", &self.base_url)
+            .field("issuer", &self.issuer)
+            .field("issuer_validator", &self.issuer_validator)
+            .field("scopes", &self.scopes)
+            .field("jwt_algorithm", &self.jwt_algorithm)
+            .field("jwt_public_key", &self.jwt_public_key)
+            .field("verify_jwt", &self.verify_jwt)
+            .field("use_nonce", &self.use_nonce)
+            .field("token_auth_method", &self.token_auth_method)
+            .field("email_claims", &self.email_claims)
+            .field("require_email", &self.require_email)
+            .field("user_info", &self.user_info)
+            .field("logout_token_replay_ttl", &self.logout_token_replay_ttl)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("clock_skew", &self.clock_skew)
+            .field("http_timeout", &self.http_timeout)
+            .field("http_connect_timeout", &self.http_connect_timeout)
+            .field("proxy", &self.proxy)
+            .field("post_logout_redirect_uri", &self.post_logout_redirect_uri)
+            .finish()
+    }
+}
+
 impl ProviderConfig {
     /// A provider discovered at `base_url`, such as `https://id.example.com`.
     #[must_use]
@@ -181,6 +226,9 @@ impl ProviderConfig {
             realm: self.realm.or(defaults.realm),
             domain: self.domain.or(defaults.domain),
             auth_server: self.auth_server.or(defaults.auth_server),
+            client_id: self.client_id.or(defaults.client_id),
+            client_secret: self.client_secret.or(defaults.client_secret),
+            redirect: self.redirect.or(defaults.redirect),
             base_url: self.base_url.or(defaults.base_url),
             issuer: self.issuer.or(defaults.issuer),
             issuer_validator: self.issuer_validator.or(defaults.issuer_validator),
@@ -282,6 +330,9 @@ impl ProviderConfig {
             realm: string("REALM"),
             domain: string("DOMAIN"),
             auth_server: string("AUTH_SERVER"),
+            client_id: string("CLIENT_ID"),
+            client_secret: string("CLIENT_SECRET"),
+            redirect: string("REDIRECT_URI"),
             base_url,
             issuer,
             issuer_validator: None,
@@ -336,6 +387,9 @@ mod tests {
         let config = OpenIdConnectConfig::from_env(&Env::from_iter([
             ("OIDC_PROVIDERS", "acme-id, okta"),
             ("ACME_ID_BASE_URL", "https://id.example.com"),
+            ("ACME_ID_CLIENT_ID", "acme-client"),
+            ("ACME_ID_CLIENT_SECRET", "s3cr3t"),
+            ("ACME_ID_REDIRECT_URI", "/login/acme/callback"),
             ("ACME_ID_ISSUER", "https://issuer.example.com"),
             ("ACME_ID_SCOPES", "email roles,\topenid"),
             ("ACME_ID_POST_LOGOUT_REDIRECT_URI", "/goodbye"),
@@ -359,6 +413,9 @@ mod tests {
         let acme = &config.providers["acme-id"];
         assert_eq!(acme.base_url.as_deref(), Some("https://id.example.com"));
         assert_eq!(acme.issuer.as_deref(), Some("https://issuer.example.com"));
+        assert_eq!(acme.client_id.as_deref(), Some("acme-client"));
+        assert_eq!(acme.redirect.as_deref(), Some("/login/acme/callback"));
+        assert!(!format!("{acme:?}").contains("s3cr3t"));
         assert_eq!(acme.all_scopes(&providers::Generic), ["openid", "email", "roles"]);
         assert_eq!(acme.post_logout_redirect_uri.as_deref(), Some("/goodbye"));
         assert_eq!(acme.user_info, None);
