@@ -12,11 +12,13 @@ use url::Url;
 use crate::discovery::issuer;
 use crate::driver::now;
 use crate::jwt::{self, ClaimsCheck};
+use crate::login::{LOGIN_KEY, SessionLogin};
 
 /// The event a logout token must carry (Back-Channel Logout 2.4).
 const LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
 
-/// Starts a logout at the provider, after the application has logged the user out itself.
+/// Starts a logout at the provider. The session's login sends its ID token as `id_token_hint`, so
+/// build the redirect before logging the user out of the application, which empties the session.
 ///
 /// ```ignore
 /// use laravel::auth::Auth;
@@ -25,9 +27,10 @@ const LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
 /// use crate::models::User;
 ///
 /// pub async fn destroy(auth: Auth<User>, request: Request) -> laravel::Result<Redirect> {
+///     let redirect = laravel_openid_connect::logout("acme").return_to("/").redirect(&request).await?;
 ///     auth.logout().await?;
 ///
-///     laravel_openid_connect::logout("acme").return_to("/").redirect(&request).await
+///     Ok(redirect)
 /// }
 /// ```
 pub fn logout(provider: impl Into<Provider>) -> PendingLogout {
@@ -59,7 +62,8 @@ impl PendingLogout {
     }
 
     /// The ID token the provider issued at login, which proves to it which client and user the
-    /// logout is for. Without one, a provider may ask the user to confirm and ignore `return_to`.
+    /// logout is for, instead of the one the session kept from [`user`](crate::user). Without one,
+    /// a provider may ask the user to confirm and ignore `return_to`.
     pub fn id_token_hint(mut self, id_token: impl Into<String>) -> Self {
         self.id_token_hint = Some(id_token.into());
         self
@@ -82,6 +86,7 @@ impl PendingLogout {
     pub async fn redirect(self, request: &Request) -> laravel::Result<Redirect> {
         let issuer = issuer(self.provider.clone()).await?;
         let metadata = issuer.ensure().await?;
+        let hint = self.id_token_hint.or_else(|| session_id_token(request, &self.provider));
         let config = laravel::config();
         let return_to = self
             .return_to
@@ -104,7 +109,7 @@ impl PendingLogout {
             if let Some(client) = config.social.client(self.provider.as_str()) {
                 query.append_pair("client_id", &client.client_id);
             }
-            if let Some(hint) = &self.id_token_hint {
+            if let Some(hint) = &hint {
                 query.append_pair("id_token_hint", hint);
             }
             if let Some(return_to) = &return_to {
@@ -117,6 +122,18 @@ impl PendingLogout {
 
         Ok(crate::leave_for(request, url.into()))
     }
+}
+
+/// The ID token of the session's login with the provider, which the session then forgets.
+fn session_id_token(request: &Request, provider: &Provider) -> Option<String> {
+    let session = request.session().ok()?;
+    let login: SessionLogin = session.get(LOGIN_KEY)?;
+    if login.provider != *provider {
+        return None;
+    }
+    session.forget(LOGIN_KEY);
+
+    Some(login.id_token)
 }
 
 /// A provider ended a user's session there, and told this application with a verified logout

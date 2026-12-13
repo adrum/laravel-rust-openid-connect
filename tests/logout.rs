@@ -1,6 +1,6 @@
 mod common;
 
-use common::{CLIENT_ID, ISSUER, id_token_claims, provider, signed_jwt};
+use common::{CLIENT_ID, FakeProvider, ISSUER, id_token_claims, provider, signed_jwt};
 use laravel::event;
 use laravel::testing::prelude::*;
 use laravel_openid_connect::BackchannelLogout;
@@ -35,6 +35,27 @@ async fn logging_out_goes_to_the_end_session_endpoint(app: Application) {
     );
     assert_eq!(query["client_id"], CLIENT_ID);
     assert_eq!(query["post_logout_redirect_uri"], "https://app.example.test/goodbye");
+}
+
+#[laravel::test(app = common::create)]
+async fn logging_out_sends_the_logins_id_token_once(app: Application) {
+    let provider = FakeProvider::new();
+    let login = provider.log_in(&app).await;
+    let id_token = login.json()["id_token"].as_str().unwrap().to_owned();
+
+    let first = app.post("/logout").with_cookies_from(&login).await;
+    assert_eq!(query(&first).get("id_token_hint"), Some(&id_token));
+
+    let second = app.post("/logout").with_cookies_from(&first).await;
+    assert_eq!(query(&second).get("id_token_hint"), None);
+}
+
+fn query(response: &laravel::testing::TestResponse) -> std::collections::HashMap<String, String> {
+    Url::parse(response.header("location").unwrap())
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect()
 }
 
 #[laravel::test(app = common::create)]

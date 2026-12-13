@@ -109,18 +109,21 @@ Each provider is also a social login provider under its name, so `social::redire
 
 ## Logging out
 
-After logging the user out of your app, send them to the provider's end session endpoint:
+Send the user to the provider's end session endpoint with `client_id`, `post_logout_redirect_uri`, and the login's ID token as `id_token_hint`, which the session kept from `user`. Build the redirect before logging the user out of your app, which empties the session:
 
 ```rust
 pub async fn destroy(auth: Auth<User>, request: Request) -> laravel::Result<Redirect> {
-    auth.logout().await?;
-
-    laravel_openid_connect::logout("acme")
+    let redirect = laravel_openid_connect::logout("acme")
         .return_to("/")
         .redirect(&request)
-        .await
+        .await?;
+    auth.logout().await?;
+
+    Ok(redirect)
 }
 ```
+
+`.id_token_hint(..)` sends another ID token, such as one you stored to log out from elsewhere. A provider without an end session endpoint sends the browser straight to `return_to`, or `/`.
 
 Inertia visits get a `409` with `X-Inertia-Location`, so the browser leaves with a full page load.
 
@@ -143,7 +146,6 @@ The replay check stores each token's `jti` in the cache, so use a shared store s
 
 ## Limitations
 
-- Logout can't send `id_token_hint` on its own. Providers that require it may ask the user to confirm and ignore `return_to`. Pass a token with `.id_token_hint(..)` if you have one.
 - A social login that arrives before the first discovery finishes gets a `502`, and discovery starts in the background for the next attempt.
 
 ## Testing
