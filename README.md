@@ -28,7 +28,7 @@ Application::configure()
 
 ## Configuration
 
-Name your providers in `OIDC_PROVIDERS`. Each one reads its settings from variables named after it, the same way social login reads its client:
+Name your providers in `OIDC_PROVIDERS`. Each one reads its settings from variables named after it, the same way social login reads its client (`acme-id` reads `ACME_ID_*`):
 
 ```ini
 OIDC_PROVIDERS=acme
@@ -36,25 +36,51 @@ OIDC_PROVIDERS=acme
 ACME_BASE_URL=https://id.example.com
 ACME_CLIENT_ID=
 ACME_CLIENT_SECRET=
-
-# Optional
-ACME_ISSUER=                           # the `iss` tokens must name, instead of the discovery document's
-ACME_SCOPES="openid email roles"       # replaces openid email profile; openid is always sent
-ACME_EMAIL_CLAIMS=email                # claims the email comes from, the first that holds one
-ACME_REQUIRE_EMAIL=false               # fail logins without an email
-ACME_USER_INFO=                        # merge the user info claims: true always, false never, unset when the ID token has no email
-ACME_JWT_ALGORITHM=RS256,ES256         # pin the signing algorithms
-ACME_JWT_PUBLIC_KEY=                   # a PEM key or certificate to use instead of the JWKS
-ACME_POST_LOGOUT_REDIRECT_URI=/        # where the provider sends users after logout
-ACME_CACHE_TTL=3600                    # seconds the discovery document and keys are kept
-ACME_CLOCK_SKEW=0                      # seconds the provider's clock may drift, for exp, nbf, and iat
-ACME_HTTP_TIMEOUT=10                   # seconds a call to the provider may take
-ACME_HTTP_CONNECT_TIMEOUT=5            # seconds connecting to the provider may take
-ACME_PROXY=                            # a proxy for calls to the provider, such as http://proxy.internal:3128
-ACME_REDIRECT_URI=/auth/acme/callback  # social login's callback, if it differs
 ```
 
-Discovery reads `{BASE_URL}/.well-known/openid-configuration`, which must use `https` unless its host is `localhost`, `*.localhost`, or a loopback address, and tokens must name the document's `issuer`, which may differ from the URL, unless `{PROVIDER}_ISSUER` names another. `{PROVIDER}_ISSUER` used to name the discovery base, and set alone, it still does. `{PROVIDER}_CLIENT_ID`, `{PROVIDER}_CLIENT_SECRET`, and `{PROVIDER}_REDIRECT_URI` are social login's, and the package reads them too. Without a secret, the client is public and relies on PKCE, which only the package's own login supports. Register `https://your-app.test/auth/acme/callback` as the client's redirect URI with the provider.
+| Variable | Default | |
+| --- | --- | --- |
+| `OIDC_PROVIDERS` | none | Provider names, separated by commas |
+| `{NAME}_PROVIDER` | any provider at `BASE_URL` | `entra`, `keycloak`, `auth0`, `okta`, `google`, `telegram`, or one you [register](#your-own-providers) |
+| `{NAME}_BASE_URL` | derived by `PROVIDER` | Discovery reads `{BASE_URL}/.well-known/openid-configuration`. Must be `https`, unless the host is `localhost`, `*.localhost`, or a loopback address |
+| `{NAME}_TENANT` | `common` | Entra's tenant |
+| `{NAME}_SERVER_URL`, `{NAME}_REALM` | none | Keycloak's server and realm |
+| `{NAME}_DOMAIN` | none | Auth0's or Okta's domain |
+| `{NAME}_AUTH_SERVER` | none | Okta's custom authorization server |
+| `{NAME}_CLIENT_ID`, `{NAME}_CLIENT_SECRET` | none | Social login's, read here too. Without a secret, the client is public and relies on PKCE |
+| `{NAME}_REDIRECT_URI` | `/auth/{name}/callback` | The callback registered with the provider. A path resolves against `APP_URL` |
+| `{NAME}_ISSUER` | the discovery document's `issuer` | The `iss` tokens must name. Set without `BASE_URL`, it's the base URL, as it used to be |
+| `{NAME}_SCOPES` | `openid email profile` | Replaces the defaults, separated by whitespace or commas. `openid` is always sent |
+| `{NAME}_EMAIL_CLAIMS` | `email` (Entra: `preferred_username`) | Claims the email comes from, the first that holds one winning |
+| `{NAME}_REQUIRE_EMAIL` | `false` | Fail logins without an email |
+| `{NAME}_USER_INFO` | when the ID token has no email | Read the user info endpoint: `true` on every login, `false` never |
+| `{NAME}_VERIFY_JWT` | `true` | Verify ID tokens' signatures. Back-channel logout tokens are always verified |
+| `{NAME}_JWT_PUBLIC_KEY` | none | A PEM public key or certificate to verify with instead of the JWKS. `\n` may stand for line breaks |
+| `{NAME}_JWT_ALGORITHM` | advertised, else `RS256` | The signing algorithms tokens may use, such as `RS256,ES256` |
+| `{NAME}_TOKEN_AUTH_METHOD` | advertised, preferring basic | `client_secret_basic` or `client_secret_post` |
+| `{NAME}_USE_NONCE` | `true` | Send and check a `nonce` |
+| `{NAME}_POST_LOGOUT_REDIRECT_URI` | none | Where the provider sends users after [logout](#logging-out) |
+| `{NAME}_LOGOUT_TOKEN_REPLAY_TTL` | until the token expires, plus the skew and a minute | Seconds a back-channel logout token's `jti` is remembered. `0` turns the replay check off |
+| `{NAME}_CACHE_TTL` | `3600` | Seconds the discovery document and keys are kept |
+| `{NAME}_CLOCK_SKEW` | `0` | Seconds the provider's clock may drift, for `exp`, `nbf`, and `iat` |
+| `{NAME}_HTTP_TIMEOUT`, `{NAME}_HTTP_CONNECT_TIMEOUT` | `10`, `5` | Seconds a call to the provider, and connecting to it, may take |
+| `{NAME}_PROXY` | none | A proxy for calls to the provider, such as `http://proxy.internal:3128` |
+
+Tokens must name the discovery document's `issuer`, which may differ from the base URL, as Entra's `{tenantid}` template and Auth0's trailing slash do. Register `https://your-app.test/auth/acme/callback` as the client's redirect URI with the provider. A provider without a base URL, or of an unknown kind, is left out with a warning.
+
+You can also add or change providers in code. `ProviderConfig` has a field for each variable:
+
+```rust
+use laravel_openid_connect::{OpenIdConnectConfig, ProviderConfig};
+
+Application::configure()
+    .with_config(|config, _| {
+        config
+            .section_mut::<OpenIdConnectConfig>()
+            .providers
+            .insert("okta".into(), ProviderConfig::new("https://example.okta.com"));
+    })
+```
 
 ## Built-in providers
 
@@ -119,20 +145,6 @@ A provider whose issuer a strict comparison can't match takes an `IssuerValidato
 provider.issuer_validator = Some(Arc::new(|_expected: &str, claims: &Value| {
     claims["iss"].as_str().is_some_and(|iss| iss.starts_with("https://sso.mycorp.example/"))
 }));
-```
-
-You can also add providers in code:
-
-```rust
-use laravel_openid_connect::{OpenIdConnectConfig, ProviderConfig};
-
-Application::configure()
-    .with_config(|config, _| {
-        config
-            .section_mut::<OpenIdConnectConfig>()
-            .providers
-            .insert("okta".into(), ProviderConfig::new("https://example.okta.com"));
-    })
 ```
 
 ## Logging in
@@ -201,7 +213,7 @@ A failed login returns social login's errors: `Denied` (`403`) when the user can
 
 ### Social login
 
-Each provider is also a social login provider under its name, so `social::redirect`, `social::user`, and `social::fake` work for it as they do for Google. That path checks the ID token's claims but not its signature or a `nonce`, since social login doesn't hand its drivers the raw ID token. It's fine when sign-in is all you need, but use the package's login for verified tokens, logout's `id_token_hint`, and the `sid` back-channel logout names.
+Each provider is also a social login provider under its name, so `social::redirect`, `social::user`, and `social::fake` work for it as they do for Google. That path checks the ID token's claims but not its signature or a `nonce`, since social login doesn't hand its drivers the raw ID token, and it always sends the client secret in the form. It's fine when sign-in is all you need, but use the package's login for verified tokens, logout's `id_token_hint`, and the `sid` back-channel logout names. Social login's endpoints are synchronous, so one that arrives before the first discovery finishes gets a `502`, and discovery starts in the background for the next attempt.
 
 ## Logging out
 
@@ -255,7 +267,7 @@ if let Err(error) = laravel_openid_connect::connection("acme").revoke(&refresh_t
 
 `revoke` returns `Ok(true)` when the provider answers `200` or `204`, which it does even for a token already revoked, so `Ok(false)` means it refused, such as the client's credentials. A provider without a revocation endpoint, or one that can't be reached, fails.
 
-Access, refresh, and ID tokens are bearer credentials. To keep them past the session, such as to refresh or revoke from a queued job or back-channel logout, store them [encrypted](https://laravel.com/rust/docs/encryption) and never where JavaScript can read them.
+Access, refresh, and ID tokens are bearer credentials. To keep them past the session, such as to refresh or revoke from a queued job or back-channel logout, store them encrypted with `laravel::crypt::encrypt`, and never where JavaScript can read them.
 
 ## Back-channel logout
 
@@ -267,18 +279,16 @@ use laravel_openid_connect::BackchannelLogout;
 
 #[listener]
 pub async fn end_sessions(logout: Event<BackchannelLogout>) -> laravel::Result<()> {
-    // Find the user by `logout.provider` and `logout.subject`, then end their sessions...
+    // End the sessions that logged in with `logout.session`, or all of `logout.subject`'s...
     Ok(())
 }
 ```
 
+`logout.session` is the `sid` the login returned as `user.sid`, so remember it with the session ID at login. A provider that sends no `sid` (see `backchannel_logout_session_supported` in its discovery document) names only the user.
+
 To receive logout tokens at an endpoint of your own, `verify_logout_token("acme", &token)` runs the same checks and returns the token's claims, or why it refused it; answer the provider with a `400` then.
 
 The replay check stores each token's `jti` in the cache until the token expires, plus the clock skew and a minute, so use a shared store such as Redis or the database when you run more than one process. `{PROVIDER}_LOGOUT_TOKEN_REPLAY_TTL` sets how many seconds instead, and `0` turns the check off for apps that handle replays themselves.
-
-## Limitations
-
-- A social login that arrives before the first discovery finishes gets a `502`, and discovery starts in the background for the next attempt.
 
 ## Testing
 
@@ -287,6 +297,23 @@ For routes that use `social::user`, `social::fake()` works for these providers l
 ```rust
 let social = social::fake().with("acme", social::User::fake("42").verified_email("taylor@example.com"));
 ```
+
+For the package's own login, fake the provider's endpoints with `laravel::http::client::fake()`: discovery, the keys, and a token endpoint that signs an ID token with the `nonce` from the authorization redirect. The package's own tests do this in `tests/common`.
+
+## Compared with socialiteproviders/openidconnect
+
+This is the Laravel for Rust counterpart of [socialiteproviders/openidconnect](https://github.com/SocialiteProviders/OpenIDConnect) 1.3, and of the Go sibling [laravel-go-openid-connect](https://github.com/adrum/laravel-go-openid-connect). It keeps the reference's checks, settings, and defaults, with these differences:
+
+- Providers come from `OIDC_PROVIDERS` and `{NAME}_*` variables, the reference's keys upper-snake-cased, rather than `config/oidc.php` connections. There's no `oidc_` driver prefix and no single `services.openidconnect` connection, which are how Socialite finds drivers.
+- Provider classes are `IdentityProvider` values registered by name, and `issuer_validator` is an `IssuerValidator` value in `ProviderConfig`, since Rust can't resolve a class from its name. `validateIssuerUsing` is `Connection::validate_issuer_using`.
+- Of the `guzzle` options, only the timeouts and proxy are settings.
+- Discovery and keys are cached in memory, per process, rather than in the cache, which PHP needs because each request starts afresh. The replay check's `jti`s are in the cache, as in the reference.
+- HMAC is never accepted, even with a shared secret as `JWT_PUBLIC_KEY`, which the reference allows.
+- The user info endpoint never replaces the ID token's own claims (`iss`, `sub`, `aud`, `nonce` and so on), where the reference merges it over all of them. `{NAME}_USER_INFO` can also read it on every login, or never.
+- Stricter: RSA keys need 2048 bits, logout tokens' `typ` and `azp` are checked when present, and Entra's issuer template is refused for a token without a `tid`.
+- A logout from a provider without an end session endpoint, such as Google, sends the browser to `return_to` rather than failing, as the Go sibling does.
+- `refresh_token` fails on an OAuth error response rather than returning it.
+- Beyond the reference: the back-channel logout route and its event, the login's ID token kept in the session for `id_token_hint`, public clients, and each provider registered with social login.
 
 ## License
 

@@ -1,15 +1,20 @@
 //! The OpenID Connect providers users can log in with, a config section read from the environment.
 //!
-//! `OIDC_PROVIDERS` names the providers, and each reads its issuer and options from variables named
-//! after it, as social login reads its client:
+//! `OIDC_PROVIDERS` names the providers, and each reads its settings from variables named after it,
+//! socialiteproviders/openidconnect's connection keys upper-snake-cased, as social login reads its
+//! client:
 //!
 //! ```ini
-//! OIDC_PROVIDERS=acme
+//! OIDC_PROVIDERS=acme,staff
 //!
 //! ACME_BASE_URL=https://id.example.com
-//! ACME_SCOPES=roles
+//! ACME_SCOPES="openid email roles"
 //! ACME_CLIENT_ID=
 //! ACME_CLIENT_SECRET=
+//!
+//! STAFF_PROVIDER=keycloak
+//! STAFF_SERVER_URL=https://id.example.com
+//! STAFF_REALM=staff
 //! ```
 //!
 //! The application may also add or change providers in `with_config`:
