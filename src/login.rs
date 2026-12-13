@@ -258,7 +258,11 @@ impl Connection {
             return Err(issuer.error("sent no email for the user"));
         }
 
-        let user = User::map(self.provider.clone(), raw, email, &response, id_token);
+        let mut user = User::map(self.provider.clone(), raw, email, &response, id_token);
+        issuer
+            .kind()
+            .map_user(&mut user)
+            .map_err(|problem| issuer.error(format!("the ID token {problem}")))?;
         session.put(
             LOGIN_KEY,
             SessionLogin {
@@ -502,6 +506,7 @@ async fn verify_id_token(
     }
     ClaimsCheck {
         issuer: issuer.expected_issuer(metadata),
+        validator: issuer.issuer_validator(),
         client_id: &client.client_id,
         now: now(),
         leeway: jwt::LEEWAY,
@@ -603,7 +608,7 @@ pub struct User {
 }
 
 impl User {
-    fn map(
+    pub(crate) fn map(
         provider: Provider,
         raw: Value,
         email: Option<(String, bool)>,

@@ -14,6 +14,7 @@ use crate::OpenIdConnectConfig;
 use crate::discovery::{self, Issuer, Issuers};
 use crate::driver::OpenIdDriver;
 use crate::logout;
+use crate::providers::{self, IdentityProvider};
 
 /// The OpenID Connect service provider. It registers each configured provider with social login,
 /// a tick that discovers them in the server and queue workers, and the back-channel logout route.
@@ -32,18 +33,35 @@ impl ServiceProvider for OpenIdConnect {
     }
 
     fn register(&self, app: &mut Registrar) {
-        let providers = app.config().section::<OpenIdConnectConfig>().providers.clone();
+        let config = app.config().section::<OpenIdConnectConfig>().clone();
+        let providers = config.providers;
         let mut issuers = BTreeMap::new();
 
         for (name, settings) in providers {
             let provider = Provider::from(name);
+            let prefix = laravel::config::social::Social::env_prefix(provider.as_str());
+            let kind: Arc<dyn IdentityProvider> = match settings.provider.as_deref() {
+                None => Arc::new(providers::Generic),
+                Some(kind) => match config.identity_providers.get(&kind.to_ascii_lowercase()) {
+                    Some(kind) => kind.clone(),
+                    None => {
+                        let known: Vec<_> = config.identity_providers.keys().map(String::as_str).collect();
+                        tracing::warn!(
+                            "{prefix}_PROVIDER is `{kind}`, which isn't one of {}: the `{provider}` OpenID Connect provider is off",
+                            known.join(", ")
+                        );
+                        continue;
+                    }
+                },
+            };
+            let defaults = kind.config_defaults(&settings);
+            let settings = settings.or(defaults);
             let Some(url) = settings.base_url.clone() else {
-                let prefix = laravel::config::social::Social::env_prefix(provider.as_str());
                 tracing::warn!("set {prefix}_BASE_URL to log in with the `{provider}` OpenID Connect provider");
                 continue;
             };
             let client = app.config().social.client(provider.as_str()).cloned();
-            let issuer = Arc::new(Issuer::new(provider.clone(), url, settings.clone(), client));
+            let issuer = Arc::new(Issuer::new(provider.clone(), url, settings, kind, client));
             issuers.insert(provider.clone(), issuer.clone());
 
             app.social()

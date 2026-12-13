@@ -24,21 +24,55 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use laravel::config::Env;
+
+use crate::providers::{self, IdentityProvider, IssuerValidator};
 
 /// The scopes every login asks for, which return the standard profile claims.
 pub(crate) const DEFAULT_SCOPES: [&str; 3] = ["openid", "email", "profile"];
 
-/// The OpenID Connect providers, by the name social login knows each by.
-#[derive(Debug, Clone, Default)]
+/// The OpenID Connect providers, by the name social login knows each by, and the kinds of provider
+/// they may name.
+#[derive(Debug, Clone)]
 pub struct OpenIdConnectConfig {
     pub providers: BTreeMap<String, ProviderConfig>,
+    /// The kinds a provider may name in `{PROVIDER}_PROVIDER`, by name: `entra`, `keycloak`,
+    /// `auth0`, `okta`, `google`, `telegram`, and those the application adds with
+    /// [`identity_provider`](Self::identity_provider).
+    pub identity_providers: BTreeMap<String, Arc<dyn IdentityProvider>>,
+}
+
+impl Default for OpenIdConnectConfig {
+    fn default() -> Self {
+        Self {
+            providers: BTreeMap::new(),
+            identity_providers: providers::built_in()
+                .into_iter()
+                .map(|(name, kind)| (name.to_owned(), kind))
+                .collect(),
+        }
+    }
 }
 
 /// One OpenID Connect provider, a connection in socialiteproviders/openidconnect's terms.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderConfig {
+    /// The kind of provider, which derives settings from friendlier ones: `entra`, `keycloak`,
+    /// `auth0`, `okta`, `google`, `telegram`, or one the application registered. When `None`, any
+    /// provider at `base_url`. Read from `{PROVIDER}_PROVIDER`.
+    pub provider: Option<String>,
+    /// Entra's tenant, `common` unless set. Read from `{PROVIDER}_TENANT`.
+    pub tenant: Option<String>,
+    /// Keycloak's server, such as `https://id.example.com`. Read from `{PROVIDER}_SERVER_URL`.
+    pub server_url: Option<String>,
+    /// Keycloak's realm. Read from `{PROVIDER}_REALM`.
+    pub realm: Option<String>,
+    /// Auth0's or Okta's domain, such as `acme.okta.com`. Read from `{PROVIDER}_DOMAIN`.
+    pub domain: Option<String>,
+    /// Okta's custom authorization server, such as `default`. Read from `{PROVIDER}_AUTH_SERVER`.
+    pub auth_server: Option<String>,
     /// The issuer's URL, such as `https://id.example.com`. Discovery reads
     /// `{base_url}/.well-known/openid-configuration`. Read from `{PROVIDER}_BASE_URL`, or from a
     /// `{PROVIDER}_ISSUER` set without it, which used to name the base.
@@ -46,6 +80,9 @@ pub struct ProviderConfig {
     /// The `iss` the provider's tokens must name, instead of the discovery document's `issuer`.
     /// Read from `{PROVIDER}_ISSUER` when `{PROVIDER}_BASE_URL` is set too.
     pub issuer: Option<String>,
+    /// How a token's `iss` is compared with the expected issuer, strictly unless set. Entra sets
+    /// [`EntraIssuerValidator`](crate::EntraIssuerValidator).
+    pub issuer_validator: Option<Arc<dyn IssuerValidator>>,
     /// The scopes every login asks for, instead of `openid email profile`, such as
     /// `openid email roles`. `openid` is always sent, since without it there's no ID token. Read
     /// from `{PROVIDER}_SCOPES`, separated by whitespace or commas.
@@ -87,22 +124,48 @@ impl ProviderConfig {
         }
     }
 
-    /// The scopes every login asks for: the configured ones, or else the defaults, with `openid`
-    /// first.
-    pub(crate) fn all_scopes(&self) -> Vec<String> {
+    /// The scopes every login asks for: the configured ones, or else the kind's defaults, with
+    /// `openid` first.
+    pub(crate) fn all_scopes(&self, kind: &dyn IdentityProvider) -> Vec<String> {
         let configured = if self.scopes.is_empty() {
-            DEFAULT_SCOPES.map(str::to_owned).to_vec()
+            kind.default_scopes()
         } else {
             self.scopes.clone()
         };
 
         let mut scopes = vec!["openid".to_owned()];
-        for scope in configured {
+        for scope in kind.scopes(configured) {
             if !scopes.contains(&scope) {
                 scopes.push(scope);
             }
         }
         scopes
+    }
+
+    /// These settings, with `defaults` wherever they set nothing.
+    #[must_use]
+    pub(crate) fn or(self, defaults: Self) -> Self {
+        let list = |list: Vec<String>, default: Vec<String>| if list.is_empty() { default } else { list };
+
+        Self {
+            provider: self.provider.or(defaults.provider),
+            tenant: self.tenant.or(defaults.tenant),
+            server_url: self.server_url.or(defaults.server_url),
+            realm: self.realm.or(defaults.realm),
+            domain: self.domain.or(defaults.domain),
+            auth_server: self.auth_server.or(defaults.auth_server),
+            base_url: self.base_url.or(defaults.base_url),
+            issuer: self.issuer.or(defaults.issuer),
+            issuer_validator: self.issuer_validator.or(defaults.issuer_validator),
+            scopes: list(self.scopes, defaults.scopes),
+            jwt_algorithm: list(self.jwt_algorithm, defaults.jwt_algorithm),
+            jwt_public_key: self.jwt_public_key.or(defaults.jwt_public_key),
+            token_auth_method: self.token_auth_method.or(defaults.token_auth_method),
+            email_claims: list(self.email_claims, defaults.email_claims),
+            require_email: self.require_email.or(defaults.require_email),
+            user_info: self.user_info.or(defaults.user_info),
+            post_logout_redirect_uri: self.post_logout_redirect_uri.or(defaults.post_logout_redirect_uri),
+        }
     }
 }
 
@@ -128,6 +191,22 @@ impl TokenAuthMethod {
 }
 
 impl OpenIdConnectConfig {
+    /// Registers a kind of provider under a name, which `{PROVIDER}_PROVIDER` or
+    /// [`ProviderConfig::provider`] may then give:
+    ///
+    /// ```ignore
+    /// .with_config(|config, _| {
+    ///     config
+    ///         .section_mut::<laravel_openid_connect::OpenIdConnectConfig>()
+    ///         .identity_provider("mycorp", MyCorp);
+    /// })
+    /// ```
+    pub fn identity_provider(&mut self, name: impl Into<String>, kind: impl IdentityProvider) -> &mut Self {
+        self.identity_providers
+            .insert(name.into().to_ascii_lowercase(), Arc::new(kind));
+        self
+    }
+
     pub(crate) fn from_env(env: &Env) -> Self {
         let names: String = env.get("OIDC_PROVIDERS").unwrap_or_default();
         let providers = names
@@ -137,7 +216,10 @@ impl OpenIdConnectConfig {
             .map(|name| (name.to_owned(), ProviderConfig::from_env(env, name)))
             .collect();
 
-        Self { providers }
+        Self {
+            providers,
+            ..Self::default()
+        }
     }
 }
 
@@ -159,8 +241,15 @@ impl ProviderConfig {
         };
 
         Self {
+            provider: string("PROVIDER"),
+            tenant: string("TENANT"),
+            server_url: string("SERVER_URL"),
+            realm: string("REALM"),
+            domain: string("DOMAIN"),
+            auth_server: string("AUTH_SERVER"),
             base_url,
             issuer,
+            issuer_validator: None,
             scopes: list("SCOPES"),
             jwt_algorithm: list("JWT_ALGORITHM"),
             jwt_public_key: string("JWT_PUBLIC_KEY"),
@@ -219,7 +308,7 @@ mod tests {
         let acme = &config.providers["acme-id"];
         assert_eq!(acme.base_url.as_deref(), Some("https://id.example.com"));
         assert_eq!(acme.issuer.as_deref(), Some("https://issuer.example.com"));
-        assert_eq!(acme.all_scopes(), ["openid", "email", "roles"]);
+        assert_eq!(acme.all_scopes(&providers::Generic), ["openid", "email", "roles"]);
         assert_eq!(acme.post_logout_redirect_uri.as_deref(), Some("/goodbye"));
         assert_eq!(acme.user_info, None);
         assert_eq!(acme.email_claims, ["upn", "email"]);
@@ -230,7 +319,34 @@ mod tests {
         assert_eq!(okta.issuer, None);
         assert_eq!(okta.token_auth_method, Some(TokenAuthMethod::ClientSecretPost));
         assert_eq!(acme.token_auth_method, None);
-        assert_eq!(okta.all_scopes(), ["openid", "email", "profile"]);
+        assert_eq!(okta.all_scopes(&providers::Generic), ["openid", "email", "profile"]);
+    }
+
+    #[test]
+    fn a_kind_reads_its_friendlier_settings_and_explicit_ones_win() {
+        let config = OpenIdConnectConfig::from_env(&Env::from_iter([
+            ("OIDC_PROVIDERS", "staff, sso"),
+            ("STAFF_PROVIDER", "keycloak"),
+            ("STAFF_SERVER_URL", "https://id.example.com"),
+            ("STAFF_REALM", "staff"),
+            ("SSO_PROVIDER", "auth0"),
+            ("SSO_DOMAIN", "acme.us.auth0.com"),
+            ("SSO_TOKEN_AUTH_METHOD", "client_secret_basic"),
+        ]));
+
+        let staff = &config.providers["staff"];
+        assert_eq!(staff.provider.as_deref(), Some("keycloak"));
+        let defaults = config.identity_providers["keycloak"].config_defaults(staff);
+        let resolved = staff.clone().or(defaults);
+        assert_eq!(
+            resolved.base_url.as_deref(),
+            Some("https://id.example.com/realms/staff")
+        );
+
+        let sso = &config.providers["sso"];
+        let resolved = sso.clone().or(config.identity_providers["auth0"].config_defaults(sso));
+        assert_eq!(resolved.base_url.as_deref(), Some("https://acme.us.auth0.com"));
+        assert_eq!(resolved.token_auth_method, Some(TokenAuthMethod::ClientSecretBasic));
     }
 
     #[test]

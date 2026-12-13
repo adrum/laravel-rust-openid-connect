@@ -244,6 +244,7 @@ async fn verify(provider: &Provider, token: &str) -> Result<BackchannelLogout, S
     let claims = &jws.claims;
     ClaimsCheck {
         issuer: issuer.expected_issuer(&metadata),
+        validator: issuer.issuer_validator(),
         client_id: &client_id,
         now: now(),
         leeway: jwt::LEEWAY,

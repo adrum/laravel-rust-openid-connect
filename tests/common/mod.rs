@@ -281,7 +281,7 @@ impl FakeProvider {
         let jwks = state.clone();
         let http = client::fake()
             .with(
-                "id.example.test/.well-known/openid-configuration",
+                "id.example.test/*.well-known/openid-configuration",
                 move |_: &client::Request| discovered.lock().unwrap().discovery.clone(),
             )
             .with("id.example.test/oauth/token", move |request: &client::Request| {

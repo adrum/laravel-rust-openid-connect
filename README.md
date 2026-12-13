@@ -51,6 +51,71 @@ ACME_REDIRECT_URI=/auth/acme/callback  # social login's callback, if it differs
 
 Discovery reads `{BASE_URL}/.well-known/openid-configuration`, which must use `https` unless its host is `localhost`, `*.localhost`, or a loopback address, and tokens must name the document's `issuer`, which may differ from the URL, unless `{PROVIDER}_ISSUER` names another. `{PROVIDER}_ISSUER` used to name the discovery base, and set alone, it still does. Register `https://your-app.test/auth/acme/callback` as the client's redirect URI with the provider.
 
+## Built-in providers
+
+`{PROVIDER}_PROVIDER` picks a kind of provider that knows its URL shape, so you set a tenant, realm, or domain instead of the base URL. Anything you set explicitly wins over what the kind derives:
+
+| `PROVIDER` | Reads | Derives |
+| --- | --- | --- |
+| `entra` | `TENANT` (default `common`) | `BASE_URL`, multi-tenant issuer checks with `EntraIssuerValidator`, the email from `preferred_username` only |
+| `keycloak` | `SERVER_URL`, `REALM` | `BASE_URL` = `{SERVER_URL}/realms/{REALM}` |
+| `auth0` | `DOMAIN` | `BASE_URL`, `client_secret_post` token auth |
+| `okta` | `DOMAIN`, `AUTH_SERVER` | `BASE_URL`, with `/oauth2/{AUTH_SERVER}` when named |
+| `google` | none | `BASE_URL` = `https://accounts.google.com` |
+| `telegram` | none | `BASE_URL` = `https://oauth.telegram.org`, scopes `openid profile`, the user's ID from the `id` claim, no user info call |
+
+```ini
+OIDC_PROVIDERS=entra,staff
+
+ENTRA_PROVIDER=entra
+ENTRA_TENANT=contoso.onmicrosoft.com
+ENTRA_CLIENT_ID=
+ENTRA_CLIENT_SECRET=
+
+STAFF_PROVIDER=keycloak
+STAFF_SERVER_URL=https://id.example.com
+STAFF_REALM=staff
+STAFF_CLIENT_ID=
+STAFF_CLIENT_SECRET=
+```
+
+Entra's multi-tenant discovery document names its issuer `https://login.microsoftonline.com/{tenantid}/v2.0`, and `EntraIssuerValidator` puts the token's `tid` in the placeholder before comparing. Entra's `email` claim is a directory attribute any tenant's admin can set to any address (the nOAuth takeover), so the email comes from `preferred_username`, a UPN whose domain the tenant verified, and only when it holds an `@`. Set `ENTRA_EMAIL_CLAIMS=preferred_username,email` to fall back to `email` if you trust your directory, and key accounts on `id` either way.
+
+Telegram's `id` is the numeric user ID bots and Mini Apps know; the opaque `sub` stays in `raw`. It comes with the `profile` scope, which is always asked for, and only in tokens signed with RS256 or ES256, so keep the bot's signing algorithm at one of those. A login without it fails. Telegram's ID tokens are valid for 30 seconds, so keep the server's clock in sync.
+
+### Your own providers
+
+Implement `IdentityProvider` for another provider's shape, and register it under a name `{PROVIDER}_PROVIDER` can give. `config_defaults` derives settings from the connection's own, and `default_scopes`, `scopes`, `acceptable_email`, `has_user_info`, and `map_user` change the rest:
+
+```rust
+use laravel_openid_connect::{IdentityProvider, OpenIdConnectConfig, ProviderConfig};
+
+struct MyCorp;
+
+impl IdentityProvider for MyCorp {
+    fn config_defaults(&self, config: &ProviderConfig) -> ProviderConfig {
+        let tenant = config.tenant.as_deref().unwrap_or("default");
+
+        ProviderConfig::new(format!("https://sso.mycorp.example/tenants/{tenant}"))
+    }
+}
+
+Application::configure()
+    .with_config(|config, _| {
+        config
+            .section_mut::<OpenIdConnectConfig>()
+            .identity_provider("mycorp", MyCorp);
+    })
+```
+
+A provider whose issuer a strict comparison can't match takes an `IssuerValidator` in `ProviderConfig::issuer_validator`, which a kind's `config_defaults` may set too. It gets every claim, and closures work:
+
+```rust
+provider.issuer_validator = Some(Arc::new(|_expected: &str, claims: &Value| {
+    claims["iss"].as_str().is_some_and(|iss| iss.starts_with("https://sso.mycorp.example/"))
+}));
+```
+
 You can also add providers in code:
 
 ```rust

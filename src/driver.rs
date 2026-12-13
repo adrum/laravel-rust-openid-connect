@@ -3,12 +3,13 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use laravel::auth::social::{self, Driver, Email, Profile, Tokens};
+use laravel::auth::social::{self, Driver, Profile, Tokens};
 use laravel::config::Config;
 use serde_json::Value;
 
 use crate::discovery::Issuer;
 use crate::jwt;
+use crate::login::{TokenResponse, User};
 
 pub(crate) struct OpenIdDriver {
     issuer: Arc<Issuer>,
@@ -70,6 +71,7 @@ impl Driver for OpenIdDriver {
         let mut claims = tokens.id_token()?;
         jwt::ClaimsCheck {
             issuer: self.issuer.expected_issuer(&metadata),
+            validator: self.issuer.issuer_validator(),
             client_id,
             now: now(),
             leeway: jwt::LEEWAY,
@@ -99,19 +101,28 @@ impl Driver for OpenIdDriver {
             return Err(self.issuer.error("sent no email for the user"));
         }
 
+        let mut user = User::map(
+            self.issuer.provider().clone(),
+            claims,
+            email,
+            &TokenResponse::default(),
+            String::new(),
+        );
+        self.issuer
+            .kind()
+            .map_user(&mut user)
+            .map_err(|problem| self.issuer.error(format!("the ID token {problem}")))?;
+        let user = social::User::from(user);
+
         Ok(Profile {
-            id: subject,
-            name: string(&claims, "name"),
-            nickname: string(&claims, "nickname"),
-            email: email.map(|(address, verified)| Email { address, verified }),
-            avatar: string(&claims, "picture"),
-            raw: claims,
+            id: user.id,
+            name: user.name,
+            nickname: user.nickname,
+            email: user.email,
+            avatar: user.avatar,
+            raw: user.raw,
         })
     }
-}
-
-fn string(claims: &Value, name: &str) -> Option<String> {
-    claims.get(name)?.as_str().map(str::to_owned)
 }
 
 pub(crate) fn now() -> i64 {

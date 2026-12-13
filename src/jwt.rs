@@ -284,6 +284,8 @@ fn verify_ed25519(key: &Jwk, message: &[u8], signature: &[u8]) -> bool {
 pub(crate) struct ClaimsCheck<'a> {
     /// The `iss` the token must name.
     pub issuer: &'a str,
+    /// How `iss` is compared with `issuer`.
+    pub validator: &'a dyn crate::IssuerValidator,
     /// This application's client ID, which `aud` must name.
     pub client_id: &'a str,
     /// The current time, in seconds since the epoch.
@@ -297,7 +299,7 @@ pub(crate) struct ClaimsCheck<'a> {
 impl ClaimsCheck<'_> {
     pub(crate) fn check(&self, claims: &Value) -> Result<(), String> {
         let iss = claims.get("iss").and_then(Value::as_str);
-        if iss.is_none_or(|iss| iss.is_empty() || iss != self.issuer) {
+        if !self.validator.validate(self.issuer, claims) {
             return Err(format!(
                 "was issued by `{}`, not `{}`",
                 iss.unwrap_or("nobody"),
@@ -373,6 +375,7 @@ mod tests {
     fn check(claims: &Value, now: i64) -> Result<(), String> {
         ClaimsCheck {
             issuer: "https://id.test",
+            validator: &crate::DefaultIssuerValidator,
             client_id: "client",
             now,
             leeway: 60,
@@ -421,6 +424,7 @@ mod tests {
         assert_eq!(check(&without_iat, 1_100), Ok(()));
         let logout = ClaimsCheck {
             issuer: "https://id.test",
+            validator: &crate::DefaultIssuerValidator,
             client_id: "client",
             now: 1_100,
             leeway: 0,

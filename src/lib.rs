@@ -36,12 +36,17 @@ mod login;
 mod logout;
 mod pem;
 mod provider;
+mod providers;
 
 pub use config::{OpenIdConnectConfig, ProviderConfig, TokenAuthMethod};
 pub use discovery::{Issuer, Issuers, Metadata, issuer};
 pub use login::{Connection, User, connection, redirect, user};
 pub use logout::{BackchannelLogout, PendingLogout, backchannel, logout, validate_logout_state};
 pub use provider::OpenIdConnect;
+pub use providers::{
+    Auth0, DefaultIssuerValidator, Entra, EntraIssuerValidator, Generic, Google, IdentityProvider, IssuerValidator,
+    Keycloak, Okta, Telegram,
+};
 
 /// A redirect that leaves the application. An Inertia visit fetches responses in the background
 /// and can't follow a redirect to another site, so it gets a `409` with `X-Inertia-Location`.

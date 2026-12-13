@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::config::ProviderConfig;
 use crate::driver::now;
 use crate::jwt::{self, JwkSet, Jws};
+use crate::providers::{DefaultIssuerValidator, IdentityProvider, IssuerValidator};
 
 /// How long a key set may be reused before an unknown `kid` refetches it, so a burst of forged
 /// tokens can't make every request fetch the keys again...
@@ -51,6 +52,7 @@ pub struct Issuer {
     provider: Provider,
     url: String,
     settings: ProviderConfig,
+    kind: Arc<dyn IdentityProvider>,
     client: Option<Credentials>,
     http: Client,
     /// The configured public key, which replaces the JWKS, or why it can't be read.
@@ -61,7 +63,13 @@ pub struct Issuer {
 }
 
 impl Issuer {
-    pub(crate) fn new(provider: Provider, url: String, settings: ProviderConfig, client: Option<Credentials>) -> Self {
+    pub(crate) fn new(
+        provider: Provider,
+        url: String,
+        settings: ProviderConfig,
+        kind: Arc<dyn IdentityProvider>,
+        client: Option<Credentials>,
+    ) -> Self {
         let public_key = settings.jwt_public_key.as_deref().map(|pem| {
             crate::pem::public_key(pem)
                 .map(|key| Arc::new(JwkSet { keys: vec![key] }))
@@ -76,6 +84,7 @@ impl Issuer {
             provider,
             url,
             settings,
+            kind,
             client,
             http: Client::new().configure_transport(|transport| transport.redirect(reqwest::redirect::Policy::none())),
             metadata: RwLock::new(None),
@@ -112,15 +121,28 @@ impl Issuer {
         self.settings.issuer.as_deref().unwrap_or(&metadata.issuer)
     }
 
+    /// The kind of provider.
+    pub(crate) fn kind(&self) -> &dyn IdentityProvider {
+        &*self.kind
+    }
+
+    /// How a token's `iss` is compared with the expected issuer.
+    pub(crate) fn issuer_validator(&self) -> &dyn IssuerValidator {
+        self.settings
+            .issuer_validator
+            .as_deref()
+            .unwrap_or(&DefaultIssuerValidator)
+    }
+
     /// The scopes every login asks for.
     pub(crate) fn scopes(&self) -> Vec<String> {
-        self.settings.all_scopes()
+        self.settings.all_scopes(&*self.kind)
     }
 
     /// Whether a login merges the user info endpoint's claims into these: on every login, never,
     /// or, by default, when they hold no email.
     pub(crate) fn wants_user_info(&self, claims: &Value) -> bool {
-        self.settings.user_info.unwrap_or_else(|| self.email(claims).is_none())
+        self.kind.has_user_info() && self.settings.user_info.unwrap_or_else(|| self.email(claims).is_none())
     }
 
     /// The user's email: the first of the email claims that holds one, and whether the provider
@@ -134,7 +156,10 @@ impl Issuer {
         };
 
         names.iter().find_map(|name| {
-            let value = claims.get(name)?.as_str().filter(|value| !value.is_empty())?;
+            let value = claims
+                .get(name)?
+                .as_str()
+                .filter(|value| !value.is_empty() && self.kind.acceptable_email(value))?;
             let verified = name == "email" && claims.get("email_verified") == Some(&Value::Bool(true));
             Some((value.to_owned(), verified))
         })
