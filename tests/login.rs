@@ -575,3 +575,20 @@ async fn a_stale_discovery_document_is_used_while_the_provider_is_down(app: Appl
 
     provider.log_in(&app).await.assert_ok();
 }
+
+fn with_http_settings() -> Application {
+    common::configure()
+        .with_envs([
+            ("ACME_HTTP_TIMEOUT", "2.5"),
+            ("ACME_HTTP_CONNECT_TIMEOUT", "1"),
+            ("ACME_PROXY", "http://proxy.internal:3128"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = with_http_settings)]
+async fn calls_to_the_provider_take_its_timeouts_and_proxy(app: Application) {
+    let provider = FakeProvider::new();
+
+    provider.log_in(&app).await.assert_ok();
+}

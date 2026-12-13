@@ -126,6 +126,15 @@ pub struct ProviderConfig {
     /// How many seconds the provider's clock may drift from the application's when checking a
     /// token's `exp`, `nbf`, and `iat`, none unless set. Read from `{PROVIDER}_CLOCK_SKEW`.
     pub clock_skew: Option<u64>,
+    /// How many seconds a call to the provider may take, 10 unless set. Read from
+    /// `{PROVIDER}_HTTP_TIMEOUT`.
+    pub http_timeout: Option<f64>,
+    /// How many seconds connecting to the provider may take, 5 unless set. Read from
+    /// `{PROVIDER}_HTTP_CONNECT_TIMEOUT`.
+    pub http_connect_timeout: Option<f64>,
+    /// The proxy calls to the provider go through, such as `http://proxy.internal:3128`. Read from
+    /// `{PROVIDER}_PROXY`.
+    pub proxy: Option<String>,
     /// Where the provider sends the browser after a [`logout`](crate::logout), unless the logout
     /// names another place. A path is relative to the application's URL. Read from
     /// `{PROVIDER}_POST_LOGOUT_REDIRECT_URI`.
@@ -188,6 +197,9 @@ impl ProviderConfig {
             logout_token_replay_ttl: self.logout_token_replay_ttl.or(defaults.logout_token_replay_ttl),
             cache_ttl: self.cache_ttl.or(defaults.cache_ttl),
             clock_skew: self.clock_skew.or(defaults.clock_skew),
+            http_timeout: self.http_timeout.or(defaults.http_timeout),
+            http_connect_timeout: self.http_connect_timeout.or(defaults.http_connect_timeout),
+            proxy: self.proxy.or(defaults.proxy),
         }
     }
 }
@@ -294,6 +306,9 @@ impl ProviderConfig {
             logout_token_replay_ttl: env.get(&format!("{prefix}_LOGOUT_TOKEN_REPLAY_TTL")),
             cache_ttl: env.get(&format!("{prefix}_CACHE_TTL")),
             clock_skew: env.get(&format!("{prefix}_CLOCK_SKEW")),
+            http_timeout: env.get(&format!("{prefix}_HTTP_TIMEOUT")),
+            http_connect_timeout: env.get(&format!("{prefix}_HTTP_CONNECT_TIMEOUT")),
+            proxy: string("PROXY"),
         }
     }
 }
@@ -335,6 +350,9 @@ mod tests {
             ("OKTA_LOGOUT_TOKEN_REPLAY_TTL", "0"),
             ("OKTA_CACHE_TTL", "600"),
             ("OKTA_CLOCK_SKEW", "30"),
+            ("OKTA_HTTP_TIMEOUT", "2.5"),
+            ("OKTA_HTTP_CONNECT_TIMEOUT", "1"),
+            ("OKTA_PROXY", "http://proxy.internal:3128"),
             ("ACME_ID_TOKEN_AUTH_METHOD", "private_key_jwt"),
         ]));
 
@@ -355,6 +373,9 @@ mod tests {
         assert_eq!((acme.verify_jwt, acme.use_nonce), (None, None));
         assert_eq!(okta.logout_token_replay_ttl, Some(0));
         assert_eq!((okta.cache_ttl, okta.clock_skew), (Some(600), Some(30)));
+        assert_eq!((okta.http_timeout, okta.http_connect_timeout), (Some(2.5), Some(1.0)));
+        assert_eq!(okta.proxy.as_deref(), Some("http://proxy.internal:3128"));
+        assert_eq!((acme.http_timeout, acme.proxy.as_deref()), (None, None));
         assert_eq!(acme.token_auth_method, None);
         assert_eq!(okta.all_scopes(&providers::Generic), ["openid", "email", "profile"]);
     }

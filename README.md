@@ -48,6 +48,9 @@ ACME_JWT_PUBLIC_KEY=                   # a PEM key or certificate to use instead
 ACME_POST_LOGOUT_REDIRECT_URI=/        # where the provider sends users after logout
 ACME_CACHE_TTL=3600                    # seconds the discovery document and keys are kept
 ACME_CLOCK_SKEW=0                      # seconds the provider's clock may drift, for exp, nbf, and iat
+ACME_HTTP_TIMEOUT=10                   # seconds a call to the provider may take
+ACME_HTTP_CONNECT_TIMEOUT=5            # seconds connecting to the provider may take
+ACME_PROXY=                            # a proxy for calls to the provider, such as http://proxy.internal:3128
 ACME_REDIRECT_URI=/auth/acme/callback  # social login's callback, if it differs
 ```
 

@@ -83,6 +83,8 @@ impl Issuer {
             tracing::warn!("{provider}'s tokens {problem}");
         }
 
+        let http = http_client(&provider, &settings);
+
         Self {
             public_key,
             provider,
@@ -90,7 +92,7 @@ impl Issuer {
             settings,
             kind,
             client,
-            http: Client::new().configure_transport(|transport| transport.redirect(reqwest::redirect::Policy::none())),
+            http,
             metadata: RwLock::new(None),
             keys: RwLock::new(None),
             discovering: AtomicBool::new(false),
@@ -358,6 +360,40 @@ impl Issuer {
     pub(crate) fn error(&self, message: impl std::fmt::Display) -> social::Error {
         social::Error::Provider(format!("{}: {message}", self.provider))
     }
+}
+
+/// The client that calls the provider: it follows no redirects, so the client's credentials only
+/// reach the provider, waits as long as the provider's timeouts say, ten seconds for a response and
+/// five to connect unless set, and goes through its proxy, if any.
+fn http_client(provider: &Provider, settings: &ProviderConfig) -> Client {
+    let seconds = |value: Option<f64>, default: f64| {
+        std::time::Duration::from_secs_f64(
+            value
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .unwrap_or(default),
+        )
+    };
+    let proxy = settings
+        .proxy
+        .as_deref()
+        .and_then(|url| match reqwest::Proxy::all(url) {
+            Ok(proxy) => Some(proxy),
+            Err(error) => {
+                tracing::warn!("{provider}'s proxy `{url}` is invalid, so it's not used: {error}");
+                None
+            }
+        });
+
+    Client::new()
+        .timeout(seconds(settings.http_timeout, 10.0))
+        .connect_timeout(seconds(settings.http_connect_timeout, 5.0))
+        .configure_transport(move |transport| {
+            let transport = transport.redirect(reqwest::redirect::Policy::none());
+            match &proxy {
+                Some(proxy) => transport.proxy(proxy.clone()),
+                None => transport,
+            }
+        })
 }
 
 /// Checks that the base URL uses `https`. Every endpoint comes from it, so a plaintext issuer would
