@@ -4,17 +4,19 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
 
 use laravel::auth::social::{self, Provider};
-use laravel::http::client;
+use laravel::config::social::Credentials;
+use laravel::http::client::{Client, reqwest};
 use serde::Deserialize;
 
-use crate::jwt::{Jwk, JwkSet};
+use crate::config::ProviderConfig;
+use crate::driver::now;
+use crate::jwt::{self, JwkSet, Jws};
 
 /// How long a key set may be reused before an unknown `kid` refetches it, so a burst of forged
 /// tokens can't make every request fetch the keys again...
-const KEYS_REFETCH_AFTER: Duration = Duration::from_secs(60);
+const KEYS_REFETCH_AFTER: i64 = 60;
 
 /// What a provider's discovery document says about it.
 #[derive(Debug, Clone, Deserialize)]
@@ -30,7 +32,15 @@ pub struct Metadata {
     #[serde(default)]
     pub backchannel_logout_supported: bool,
     #[serde(default)]
+    pub backchannel_logout_session_supported: bool,
+    #[serde(default)]
+    pub revocation_endpoint: Option<String>,
+    #[serde(default)]
     pub scopes_supported: Vec<String>,
+    #[serde(default)]
+    pub id_token_signing_alg_values_supported: Vec<String>,
+    #[serde(default)]
+    pub token_endpoint_auth_methods_supported: Vec<String>,
 }
 
 /// One provider's issuer, with what discovery last found there.
@@ -38,16 +48,22 @@ pub struct Metadata {
 pub struct Issuer {
     provider: Provider,
     url: String,
+    settings: ProviderConfig,
+    client: Option<Credentials>,
+    http: Client,
     metadata: RwLock<Option<Arc<Metadata>>>,
-    keys: RwLock<Option<(Arc<JwkSet>, Instant)>>,
+    keys: RwLock<Option<(Arc<JwkSet>, i64)>>,
     discovering: AtomicBool,
 }
 
 impl Issuer {
-    pub(crate) fn new(provider: Provider, url: impl Into<String>) -> Self {
+    pub(crate) fn new(provider: Provider, settings: ProviderConfig, client: Option<Credentials>) -> Self {
         Self {
             provider,
-            url: url.into(),
+            url: settings.issuer.clone(),
+            settings,
+            client,
+            http: Client::new().configure_transport(|transport| transport.redirect(reqwest::redirect::Policy::none())),
             metadata: RwLock::new(None),
             keys: RwLock::new(None),
             discovering: AtomicBool::new(false),
@@ -64,6 +80,27 @@ impl Issuer {
     #[must_use]
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The provider's OAuth client, or `None` when its client ID and secret aren't set.
+    pub(crate) fn client(&self) -> Option<&Credentials> {
+        self.client.as_ref()
+    }
+
+    /// The scopes every login asks for.
+    pub(crate) fn scopes(&self) -> Vec<String> {
+        self.settings.all_scopes()
+    }
+
+    /// Whether a login merges the user info endpoint's claims.
+    pub(crate) fn user_info(&self) -> bool {
+        self.settings.user_info
+    }
+
+    /// The HTTP client that calls the provider. It follows no redirects, so the client's
+    /// credentials only reach the provider.
+    pub(crate) fn http(&self) -> &Client {
+        &self.http
     }
 
     /// What discovery last found, or `None` before it first succeeds.
@@ -93,7 +130,9 @@ impl Issuer {
     /// can't be read, or the document names another issuer (OpenID Connect Discovery 4.3).
     pub async fn discover(&self) -> Result<Arc<Metadata>, social::Error> {
         let url = format!("{}/.well-known/openid-configuration", self.url.trim_end_matches('/'));
-        let metadata: Metadata = client::get(&url)
+        let metadata: Metadata = self
+            .http
+            .get(&url)
             .accept_json()
             .ensure_successful()
             .send()
@@ -129,26 +168,40 @@ impl Issuer {
         }
     }
 
-    /// The key that signed a token with this `kid` and `alg`. A key the cached set lacks refetches
-    /// the set, at most once a minute, since providers rotate their keys.
-    pub(crate) async fn key(&self, kid: Option<&str>, alg: &str) -> Result<Jwk, social::Error> {
+    /// Decodes a JWT from the provider and checks its signature against the provider's keys. A
+    /// `kid` the cached keys lack, or a signature none of them verify, refetches the keys, at most
+    /// once a minute, since providers rotate their keys.
+    pub(crate) async fn verify<'a>(&self, token: &'a str) -> Result<Jws<'a>, String> {
+        let jws = Jws::decode(token)?;
+        if !jwt::ALGORITHMS.contains(&jws.header.alg.as_str()) {
+            return Err(format!("is signed with `{}`, which isn't accepted", jws.header.alg));
+        }
+
         let cached = self.keys.read().expect("keys lock").clone();
         if let Some((keys, fetched_at)) = &cached {
-            if let Some(key) = keys.find(kid, alg) {
-                return Ok(key.clone());
+            if verified_by(&jws, keys) {
+                return Ok(jws);
             }
-            if fetched_at.elapsed() < KEYS_REFETCH_AFTER {
-                return Err(self.unknown_key(kid));
+            if now() - fetched_at < KEYS_REFETCH_AFTER {
+                return Err(unverified(&jws, keys));
             }
         }
 
-        let keys = self.fetch_keys().await?;
-        keys.find(kid, alg).cloned().ok_or_else(|| self.unknown_key(kid))
+        let keys = self
+            .fetch_keys()
+            .await
+            .map_err(|error| format!("couldn't be checked: {error}"))?;
+        if verified_by(&jws, &keys) {
+            return Ok(jws);
+        }
+        Err(unverified(&jws, &keys))
     }
 
     async fn fetch_keys(&self) -> Result<Arc<JwkSet>, social::Error> {
         let metadata = self.ensure().await?;
-        let keys: JwkSet = client::get(&metadata.jwks_uri)
+        let keys: JwkSet = self
+            .http
+            .get(&metadata.jwks_uri)
             .accept_json()
             .ensure_successful()
             .send()
@@ -157,17 +210,34 @@ impl Issuer {
             .map_err(|error| self.error(format!("couldn't read the keys at {}: {error}", metadata.jwks_uri)))?;
 
         let keys = Arc::new(keys);
-        *self.keys.write().expect("keys lock") = Some((keys.clone(), Instant::now()));
+        *self.keys.write().expect("keys lock") = Some((keys.clone(), now()));
         Ok(keys)
-    }
-
-    fn unknown_key(&self, kid: Option<&str>) -> social::Error {
-        self.error(format!("has no signing key `{}`", kid.unwrap_or("without a kid")))
     }
 
     pub(crate) fn error(&self, message: impl std::fmt::Display) -> social::Error {
         social::Error::Provider(format!("{}: {message}", self.provider))
     }
+}
+
+/// Whether one of the keys that fit the token verifies its signature.
+fn verified_by(jws: &Jws<'_>, keys: &JwkSet) -> bool {
+    let candidates = keys.candidates(jws.header.kid.as_deref(), &jws.header.alg);
+    candidates.into_iter().any(|key| jws.verify(key).is_ok())
+}
+
+/// Why no key verified the token: the provider has no key that fits it, or its signature is
+/// invalid.
+fn unverified(jws: &Jws<'_>, keys: &JwkSet) -> String {
+    if keys.candidates(jws.header.kid.as_deref(), &jws.header.alg).is_empty() {
+        return match jws.header.kid.as_deref() {
+            Some(kid) => format!("is signed by the key `{kid}`, which the provider doesn't publish"),
+            None => format!(
+                "is signed with `{}`, which none of the provider's keys fit",
+                jws.header.alg
+            ),
+        };
+    }
+    "has an invalid signature".into()
 }
 
 /// Every OpenID Connect provider's issuer, by provider name. The service provider registers it in

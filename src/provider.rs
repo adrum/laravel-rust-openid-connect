@@ -37,7 +37,8 @@ impl ServiceProvider for OpenIdConnect {
 
         for (name, settings) in providers {
             let provider = Provider::from(name);
-            let issuer = Arc::new(Issuer::new(provider.clone(), &settings.issuer));
+            let client = app.config().social.client(provider.as_str()).cloned();
+            let issuer = Arc::new(Issuer::new(provider.clone(), settings.clone(), client));
             issuers.insert(provider.clone(), issuer.clone());
 
             app.social()

@@ -11,21 +11,6 @@ use crate::config::ProviderConfig;
 use crate::discovery::Issuer;
 use crate::jwt;
 
-/// Claims that describe the ID token rather than the user. The user info endpoint never replaces
-/// them, since only the ID token's are checked.
-const TOKEN_CLAIMS: [&str; 10] = [
-    "iss",
-    "sub",
-    "aud",
-    "azp",
-    "exp",
-    "iat",
-    "nbf",
-    "nonce",
-    "auth_time",
-    "sid",
-];
-
 pub(crate) struct OpenIdDriver {
     issuer: Arc<Issuer>,
     client_id: Option<String>,
@@ -86,8 +71,15 @@ impl Driver for OpenIdDriver {
         // The ID token came straight from the token endpoint over TLS, which OpenID Connect Core
         // 3.1.3.7 accepts in place of checking its signature...
         let mut claims = tokens.id_token()?;
-        jwt::check_claims(&claims, &metadata.issuer, client_id, now())
-            .map_err(|problem| self.issuer.error(format!("the ID token {problem}")))?;
+        jwt::ClaimsCheck {
+            issuer: &metadata.issuer,
+            client_id,
+            now: now(),
+            leeway: jwt::LEEWAY,
+            require_iat: false,
+        }
+        .check(&claims)
+        .map_err(|problem| self.issuer.error(format!("the ID token {problem}")))?;
         let subject = claims
             .get("sub")
             .and_then(Value::as_str)
@@ -102,7 +94,7 @@ impl Driver for OpenIdDriver {
             if info.id != subject {
                 return Err(self.issuer.error("the user info is for another user than the ID token"));
             }
-            merge_user_info(&mut claims, info.raw);
+            crate::login::merge_user_info(&mut claims, info.raw);
         }
 
         Ok(Profile {
@@ -116,18 +108,6 @@ impl Driver for OpenIdDriver {
             avatar: string(&claims, "picture"),
             raw: claims,
         })
-    }
-}
-
-/// Adds the user info's claims to the ID token's, where they're fresher, keeping the ID token's own.
-fn merge_user_info(claims: &mut Value, info: Value) {
-    let (Some(claims), Value::Object(info)) = (claims.as_object_mut(), info) else {
-        return;
-    };
-    for (name, value) in info {
-        if !TOKEN_CLAIMS.contains(&name.as_str()) {
-            claims.insert(name, value);
-        }
     }
 }
 
@@ -151,26 +131,4 @@ fn intern(scope: String) -> &'static str {
     let interned: &'static str = scope.leak();
     scopes.insert(interned);
     interned
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn user_info_adds_claims_without_replacing_the_tokens_own() {
-        let mut claims = json!({ "sub": "1", "iss": "https://id.test", "email": "old@example.com" });
-
-        merge_user_info(
-            &mut claims,
-            json!({ "sub": "2", "iss": "https://evil.test", "email": "new@example.com", "roles": ["admin"] }),
-        );
-
-        assert_eq!(
-            claims,
-            json!({ "sub": "1", "iss": "https://id.test", "email": "new@example.com", "roles": ["admin"] })
-        );
-    }
 }

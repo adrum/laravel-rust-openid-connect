@@ -1,12 +1,13 @@
 # laravel-openid-connect
 
-OpenID Connect providers for [Laravel for Rust](https://laravel.com/rust/docs)'s [social login](https://laravel.com/rust/docs/social-login).
-
-Each provider you name becomes a social login provider, configured from its issuer's discovery document. Your `/auth/{provider}/redirect` and `/auth/{provider}/callback` routes, `social::redirect`, `social::user`, and `social::fake` work for it just as they do for Google.
+An OpenID Connect client for [Laravel for Rust](https://laravel.com/rust/docs). Each provider you name is configured from its issuer's discovery document, and its logins are checked the way OpenID Connect asks.
 
 - Discovery from `{issuer}/.well-known/openid-configuration`, refreshed hourly
-- ID token checks: issuer, audience, `azp`, and lifetime
+- The authorization code flow with `state`, PKCE (`S256`), and a `nonce`, kept in the session
+- ID tokens verified against the provider's JWKS, with keys fetched again when the provider rotates them
+- ID token checks: `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `nonce`, `at_hash`, and `sub`
 - User info claims merged into the profile when their `sub` matches the ID token
+- Each provider also registered with [social login](https://laravel.com/rust/docs/social-login), for apps that only need sign-in
 - RP-initiated logout through the provider's end session endpoint
 - Back-channel logout with signed logout tokens (RS256, RS384, RS512, ES256), checked for replays
 
@@ -61,14 +62,50 @@ Application::configure()
 
 ## Logging in
 
-Follow the [social login guide](https://laravel.com/rust/docs/social-login). The profile from `social::user` has:
+Add two routes in the `web` group, which keeps the login's `state`, PKCE verifier, and `nonce` in the session:
+
+```rust
+use laravel::auth::social::Provider;
+use laravel::prelude::*;
+
+pub async fn redirect(Params(provider): Params<Provider>, request: Request) -> laravel::Result<Redirect> {
+    laravel_openid_connect::redirect(&request, provider).await
+}
+
+pub async fn callback(Params(provider): Params<Provider>, request: Request) -> laravel::Result<Redirect> {
+    let user = laravel_openid_connect::user(&request, provider).await?;
+    // Find or create the user by `user.provider` and `user.id`, then log them in...
+
+    Ok(Redirect::to("/dashboard"))
+}
+```
+
+`user` checks the callback's `state`, exchanges the code with the PKCE verifier, and verifies the ID token: its signature against the provider's JWKS (RS256, RS384, RS512, or ES256, never `none` or HMAC), `iss`, `aud`, `azp`, `exp` (required), `nbf` and `iat`, the login's `nonce` (used once), `at_hash`, and `sub`. The token endpoint gets the client's credentials with `client_secret_basic` when the provider advertises it, and in the form otherwise. The user has:
 
 - `id`: the user's `sub`
-- `name`, `nickname` (`preferred_username`), and `avatar` (`picture`)
-- `email`, verified only when the provider sends `email_verified: true`
-- `raw`: the ID token's claims together with the user info claims, such as `sid` or a custom `roles` claim
+- `email`, `email_verified`, and `verified_email()`, the address only when the provider sent `email_verified: true`
+- `name`, `nickname`, `given_name`, `family_name`, `avatar` (`picture`), `idp`, `role`, and `groups`
+- `raw`: the ID token's claims together with the user info claims, such as a custom `roles` claim. The user info endpoint never replaces the ID token's own claims (`iss`, `sub`, `aud`, `exp`, `nonce`, `sid` and so on).
+- `token`: the access and refresh tokens, and `approved_scopes()`
+- `id_token`, `sid`, and `token_response`, the token endpoint's whole response
 
-Look users up by `provider` and `id`, and link existing accounts only through `verified_email()`.
+Look users up by `provider` and `id`, and link existing accounts only through `verified_email()`. `social::User::from(user)` turns it into social login's profile.
+
+`connection` asks for more scopes or adds parameters:
+
+```rust
+laravel_openid_connect::connection("acme")
+    .scopes(["offline_access"])
+    .with([("prompt", "login")])
+    .redirect(&request)
+    .await
+```
+
+A failed login returns social login's errors: `Denied` (`403`) when the user cancels, `InvalidState` (`403`) for a callback that doesn't match a pending login, and `Provider` (`502`) when the provider fails or anything it sent fails a check.
+
+### Social login
+
+Each provider is also a social login provider under its name, so `social::redirect`, `social::user`, and `social::fake` work for it as they do for Google. That path checks the ID token's claims but not its signature or a `nonce`, since social login doesn't hand its drivers the raw ID token. It's fine when sign-in is all you need, but use the package's login for verified tokens, logout's `id_token_hint`, and the `sid` back-channel logout names.
 
 ## Logging out
 
@@ -106,17 +143,12 @@ The replay check stores each token's `jti` in the cache, so use a shared store s
 
 ## Limitations
 
-These come from laravel-rust 0.3, whose `social::Tokens` doesn't expose the raw ID token:
-
-- The ID token's signature isn't checked. It comes straight from the token endpoint over TLS, which OpenID Connect Core 3.1.3.7 accepts instead.
 - Logout can't send `id_token_hint` on its own. Providers that require it may ask the user to confirm and ignore `return_to`. Pass a token with `.id_token_hint(..)` if you have one.
-- There is no `nonce`. Social login's PKCE protects the code exchange instead.
-
-A login that arrives before the first discovery finishes gets a `502`, and discovery starts in the background for the next attempt.
+- A social login that arrives before the first discovery finishes gets a `502`, and discovery starts in the background for the next attempt.
 
 ## Testing
 
-`social::fake()` works for these providers like any other:
+For routes that use `social::user`, `social::fake()` works for these providers like any other:
 
 ```rust
 let social = social::fake().with("acme", social::User::fake("42").verified_email("taylor@example.com"));

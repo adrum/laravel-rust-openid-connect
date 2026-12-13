@@ -11,7 +11,7 @@ use url::Url;
 
 use crate::discovery::issuer;
 use crate::driver::now;
-use crate::jwt::{self, Jws};
+use crate::jwt::{self, ClaimsCheck};
 
 /// The event a logout token must carry (Back-Channel Logout 2.4).
 const LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
@@ -115,18 +115,8 @@ impl PendingLogout {
             }
         }
 
-        Ok(leave_for(request, url.into()))
+        Ok(crate::leave_for(request, url.into()))
     }
-}
-
-fn leave_for(request: &Request, url: String) -> Redirect {
-    if request.header("x-inertia").is_some() {
-        return Redirect::to(url.clone())
-            .status(409)
-            .with_header("x-inertia-location", url);
-    }
-
-    Redirect::to(url)
 }
 
 /// A provider ended a user's session there, and told this application with a verified logout
@@ -182,10 +172,7 @@ async fn verify(provider: &Provider, token: &str) -> Result<BackchannelLogout, S
         .map(|client| client.client_id.clone())
         .ok_or("is for a provider without a client ID")?;
 
-    let jws = Jws::decode(token)?;
-    if !jwt::ALGORITHMS.contains(&jws.header.alg.as_str()) {
-        return Err(format!("is signed with `{}`, which isn't accepted", jws.header.alg));
-    }
+    let jws = issuer.verify(token).await?;
     if jws
         .header
         .typ
@@ -194,14 +181,16 @@ async fn verify(provider: &Provider, token: &str) -> Result<BackchannelLogout, S
     {
         return Err("isn't a logout token".into());
     }
-    let key = issuer
-        .key(jws.header.kid.as_deref(), &jws.header.alg)
-        .await
-        .map_err(|error| error.to_string())?;
-    jws.verify(&key)?;
 
     let claims = &jws.claims;
-    jwt::check_claims(claims, &metadata.issuer, &client_id, now())?;
+    ClaimsCheck {
+        issuer: &metadata.issuer,
+        client_id: &client_id,
+        now: now(),
+        leeway: jwt::LEEWAY,
+        require_iat: true,
+    }
+    .check(claims)?;
     if !claims
         .get("events")
         .and_then(|events| events.get(LOGOUT_EVENT))

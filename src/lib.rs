@@ -1,9 +1,6 @@
-//! OpenID Connect providers for Laravel for Rust's social login.
+//! An OpenID Connect client for Laravel for Rust.
 //!
-//! Each provider named in `OIDC_PROVIDERS` becomes a social login provider, configured from its
-//! issuer's discovery document. The application's `/auth/{provider}/redirect` and
-//! `/auth/{provider}/callback` routes, `social::redirect`, `social::user`, and `social::fake` work
-//! for it as they do for Google:
+//! Each provider named in `OIDC_PROVIDERS` is configured from its issuer's discovery document:
 //!
 //! ```ini
 //! OIDC_PROVIDERS=acme
@@ -18,10 +15,14 @@
 //! })
 //! ```
 //!
-//! The profile's `id` is the user's `sub`, and its `raw` holds the ID token's claims together with
-//! the user info endpoint's, such as a `roles` claim. A login checks that the ID token was
-//! issued by the provider for this client and is current, and that the user info is for the same
-//! user.
+//! [`redirect`] sends the user to the provider with a `state`, a PKCE challenge, and a `nonce`, and
+//! [`user`] completes the login on the callback route. It verifies the ID token's signature against
+//! the provider's keys, and its issuer, audience, lifetime, `nonce`, and `at_hash`, before it
+//! returns the [`User`].
+//!
+//! Each provider is also registered with social login, so `social::redirect` and `social::user`
+//! work for it too. That path checks the ID token's claims but not its signature, since social
+//! login doesn't hand its drivers the raw ID token.
 //!
 //! [`logout`] sends the browser to the provider's end session endpoint, and the package's
 //! `POST /auth/{provider}/backchannel-logout` route dispatches [`BackchannelLogout`] when the
@@ -31,10 +32,24 @@ mod config;
 mod discovery;
 mod driver;
 mod jwt;
+mod login;
 mod logout;
 mod provider;
 
 pub use config::{OpenIdConnectConfig, ProviderConfig};
 pub use discovery::{Issuer, Issuers, Metadata, issuer};
+pub use login::{Connection, User, connection, redirect, user};
 pub use logout::{BackchannelLogout, PendingLogout, backchannel, logout};
 pub use provider::OpenIdConnect;
+
+/// A redirect that leaves the application. An Inertia visit fetches responses in the background
+/// and can't follow a redirect to another site, so it gets a `409` with `X-Inertia-Location`.
+pub(crate) fn leave_for(request: &laravel::http::Request, url: String) -> laravel::http::Redirect {
+    if request.header("x-inertia").is_some() {
+        return laravel::http::Redirect::to(url.clone())
+            .status(409)
+            .with_header("x-inertia-location", url);
+    }
+
+    laravel::http::Redirect::to(url)
+}

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// How far a provider's clock may drift from ours, in seconds.
-const LEEWAY: i64 = 60;
+pub(crate) const LEEWAY: i64 = 60;
 
 /// The algorithms a signature may use. `none` and the HMAC algorithms are never accepted: the
 /// first proves nothing, and the second would make the client secret a signing key.
@@ -86,16 +86,13 @@ pub(crate) struct JwkSet {
 }
 
 impl JwkSet {
-    /// The key that signed a token with this `kid` and `alg`. Without a `kid`, the set's only key
-    /// that fits the algorithm, since guessing among several would let any of them sign...
-    pub(crate) fn find(&self, kid: Option<&str>, alg: &str) -> Option<&Jwk> {
-        let mut candidates = self.keys.iter().filter(|key| key.fits(alg));
+    /// The keys that may have signed a token with this `kid` and `alg`: the key with that `kid`,
+    /// or without a `kid`, every key that fits the algorithm, since each is the provider's own.
+    pub(crate) fn candidates(&self, kid: Option<&str>, alg: &str) -> Vec<&Jwk> {
+        let fitting = self.keys.iter().filter(|key| key.fits(alg));
         match kid {
-            Some(kid) => candidates.find(|key| key.kid.as_deref() == Some(kid)),
-            None => {
-                let key = candidates.next()?;
-                candidates.next().is_none().then_some(key)
-            }
+            Some(kid) => fitting.filter(|key| key.kid.as_deref() == Some(kid)).collect(),
+            None => fitting.collect(),
         }
     }
 }
@@ -170,49 +167,85 @@ fn verify_p256(key: &Jwk, message: &[u8], signature: &[u8]) -> bool {
     public.verify(message, &signature).is_ok()
 }
 
-/// Checks the claims every token from the provider carries: who issued it, who it's for, and
-/// when it's valid. OpenID Connect Core 3.1.3.7 and Back-Channel Logout 2.6 both require these.
-pub(crate) fn check_claims(claims: &Value, issuer: &str, client_id: &str, now: i64) -> Result<(), String> {
-    let iss = claims.get("iss").and_then(Value::as_str);
-    if iss != Some(issuer) {
-        return Err(format!("was issued by `{}`, not `{issuer}`", iss.unwrap_or("nobody")));
-    }
+/// The claims every token from the provider must carry: who issued it, who it's for, and when it's
+/// valid. OpenID Connect Core 3.1.3.7 and Back-Channel Logout 2.6 both require these.
+pub(crate) struct ClaimsCheck<'a> {
+    /// The `iss` the token must name.
+    pub issuer: &'a str,
+    /// This application's client ID, which `aud` must name.
+    pub client_id: &'a str,
+    /// The current time, in seconds since the epoch.
+    pub now: i64,
+    /// How far the provider's clock may drift from ours, in seconds.
+    pub leeway: i64,
+    /// Whether the token must have an `iat`, as a logout token must (Back-Channel Logout 2.4).
+    pub require_iat: bool,
+}
 
-    let audiences: Vec<&str> = match claims.get("aud") {
-        Some(Value::String(audience)) => vec![audience.as_str()],
-        Some(Value::Array(audiences)) => audiences.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
+impl ClaimsCheck<'_> {
+    pub(crate) fn check(&self, claims: &Value) -> Result<(), String> {
+        let iss = claims.get("iss").and_then(Value::as_str);
+        if iss.is_none_or(|iss| iss.is_empty() || iss != self.issuer) {
+            return Err(format!(
+                "was issued by `{}`, not `{}`",
+                iss.unwrap_or("nobody"),
+                self.issuer
+            ));
+        }
+
+        let audiences: Vec<&str> = match claims.get("aud") {
+            Some(Value::String(audience)) => vec![audience.as_str()],
+            Some(Value::Array(audiences)) => audiences.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        if !audiences.contains(&self.client_id) {
+            return Err("isn't meant for this application".into());
+        }
+        let azp = claims.get("azp").and_then(Value::as_str);
+        if azp.is_some_and(|azp| azp != self.client_id) || (audiences.len() > 1 && azp.is_none()) {
+            return Err("was authorized for another party".into());
+        }
+
+        // A token without `exp` would never expire, so it's required outright...
+        let Some(expires) = numeric(claims, "exp") else {
+            return Err("has no `exp`".into());
+        };
+        if self.now - self.leeway >= expires {
+            return Err("has expired".into());
+        }
+        match numeric(claims, "iat") {
+            None if self.require_iat => return Err("has no `iat`".into()),
+            Some(issued_at) if issued_at > self.now + self.leeway => return Err("was issued in the future".into()),
+            _ => {}
+        }
+        if numeric(claims, "nbf").is_some_and(|not_before| not_before > self.now + self.leeway) {
+            return Err("isn't valid yet".into());
+        }
+
+        Ok(())
+    }
+}
+
+/// A NumericDate claim, in seconds since the epoch.
+fn numeric(claims: &Value, name: &str) -> Option<i64> {
+    let value = claims.get(name)?;
+    value.as_i64().or_else(|| value.as_f64().map(|seconds| seconds as i64))
+}
+
+/// Whether an `at_hash` claim matches the access token: the left half of the token's hash with the
+/// ID token's algorithm, base64url encoded (OpenID Connect Core 3.1.3.6).
+pub(crate) fn at_hash_matches(alg: &str, access_token: &str, at_hash: &str) -> bool {
+    use sha2::Digest as _;
+    use subtle::ConstantTimeEq as _;
+
+    let digest = match alg {
+        "RS384" | "PS384" | "ES384" => sha2::Sha384::digest(access_token).to_vec(),
+        "RS512" | "PS512" | "ES512" | "EdDSA" => sha2::Sha512::digest(access_token).to_vec(),
+        _ => sha2::Sha256::digest(access_token).to_vec(),
     };
-    if !audiences.contains(&client_id) {
-        return Err("isn't meant for this application".into());
-    }
-    let azp = claims.get("azp").and_then(Value::as_str);
-    if azp.is_some_and(|azp| azp != client_id) || (audiences.len() > 1 && azp.is_none()) {
-        return Err("was authorized for another party".into());
-    }
+    let expected = URL_SAFE_NO_PAD.encode(&digest[..digest.len() / 2]);
 
-    let Some(issued_at) = claims.get("iat").and_then(Value::as_i64) else {
-        return Err("has no `iat`".into());
-    };
-    if issued_at > now + LEEWAY {
-        return Err("was issued in the future".into());
-    }
-    if claims
-        .get("exp")
-        .and_then(Value::as_i64)
-        .is_some_and(|expires| expires + LEEWAY <= now)
-    {
-        return Err("has expired".into());
-    }
-    if claims
-        .get("nbf")
-        .and_then(Value::as_i64)
-        .is_some_and(|not_before| not_before > now + LEEWAY)
-    {
-        return Err("isn't valid yet".into());
-    }
-
-    Ok(())
+    expected.as_bytes().ct_eq(at_hash.as_bytes()).into()
 }
 
 #[cfg(test)]
@@ -225,15 +258,24 @@ mod tests {
         json!({ "iss": "https://id.test", "aud": "client", "iat": 1_000, "exp": 1_300 })
     }
 
+    fn check(claims: &Value, now: i64) -> Result<(), String> {
+        ClaimsCheck {
+            issuer: "https://id.test",
+            client_id: "client",
+            now,
+            leeway: 60,
+            require_iat: false,
+        }
+        .check(claims)
+    }
+
     #[test]
     fn claims_from_the_issuer_for_this_client_pass() {
-        assert_eq!(check_claims(&claims(), "https://id.test", "client", 1_100), Ok(()));
+        assert_eq!(check(&claims(), 1_100), Ok(()));
     }
 
     #[test]
     fn claims_are_refused_for_another_issuer_audience_or_time() {
-        let check = |claims: &Value, now| check_claims(claims, "https://id.test", "client", now);
-
         assert!(check(&claims(), 2_000).unwrap_err().contains("expired"));
         assert!(check(&claims(), 800).unwrap_err().contains("future"));
 
@@ -252,12 +294,39 @@ mod tests {
         assert_eq!(check(&other, 1_100), Ok(()));
 
         let mut other = claims();
-        other.as_object_mut().unwrap().remove("iat");
-        assert!(check(&other, 1_100).is_err());
+        other["nbf"] = json!(1_200);
+        assert!(check(&other, 1_100).unwrap_err().contains("valid yet"));
     }
 
     #[test]
-    fn a_key_set_without_kids_only_answers_when_one_key_fits() {
+    fn exp_is_required_and_iat_only_when_asked_for() {
+        let mut without_exp = claims();
+        without_exp.as_object_mut().unwrap().remove("exp");
+        assert!(check(&without_exp, 1_100).unwrap_err().contains("`exp`"));
+
+        let mut without_iat = claims();
+        without_iat.as_object_mut().unwrap().remove("iat");
+        assert_eq!(check(&without_iat, 1_100), Ok(()));
+        let logout = ClaimsCheck {
+            issuer: "https://id.test",
+            client_id: "client",
+            now: 1_100,
+            leeway: 0,
+            require_iat: true,
+        };
+        assert!(logout.check(&without_iat).unwrap_err().contains("`iat`"));
+    }
+
+    #[test]
+    fn at_hash_is_the_left_half_of_the_access_tokens_hash() {
+        // OpenID Connect Core A.3's example.
+        let access_token = "jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y";
+        assert!(at_hash_matches("RS256", access_token, "77QmUPtjPfzWtF2AnpK9RQ"));
+        assert!(!at_hash_matches("RS256", "another-token", "77QmUPtjPfzWtF2AnpK9RQ"));
+    }
+
+    #[test]
+    fn without_a_kid_every_key_that_fits_the_algorithm_is_a_candidate() {
         let key = |kid: Option<&str>| Jwk {
             kty: "EC".into(),
             kid: kid.map(str::to_owned),
@@ -271,13 +340,14 @@ mod tests {
         };
 
         let one = JwkSet { keys: vec![key(None)] };
-        assert!(one.find(None, "ES256").is_some());
-        assert!(one.find(None, "RS256").is_none());
+        assert_eq!(one.candidates(None, "ES256").len(), 1);
+        assert!(one.candidates(None, "RS256").is_empty());
 
         let two = JwkSet {
             keys: vec![key(Some("a")), key(Some("b"))],
         };
-        assert!(two.find(None, "ES256").is_none());
-        assert_eq!(two.find(Some("b"), "ES256").unwrap().kid.as_deref(), Some("b"));
+        assert_eq!(two.candidates(None, "ES256").len(), 2);
+        assert_eq!(two.candidates(Some("b"), "ES256")[0].kid.as_deref(), Some("b"));
+        assert!(two.candidates(Some("c"), "ES256").is_empty());
     }
 }

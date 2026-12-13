@@ -7,9 +7,14 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::http::client::{self, HttpFake};
 use laravel::testing::prelude::*;
 use laravel_openid_connect::OpenIdConnect;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use url::Url;
 
 pub const ISSUER: &str = "https://id.example.test";
 pub const CLIENT_ID: &str = "client-123";
@@ -32,6 +37,8 @@ pub fn configure() -> ApplicationBuilder {
             routing.web(|route| {
                 route.get("/auth/{provider}/redirect", redirect);
                 route.get("/auth/{provider}/callback", callback);
+                route.get("/oidc/{provider}/redirect", oidc_redirect);
+                route.get("/oidc/{provider}/callback", oidc_callback);
                 route.post("/logout", logout);
             });
         })
@@ -55,6 +62,37 @@ async fn callback(Params(provider): Params<Provider>) -> laravel::Result<Json<Va
         "nickname": user.nickname,
         "email": user.verified_email(),
         "avatar": user.avatar,
+        "raw": user.raw,
+    })))
+}
+
+async fn oidc_redirect(Params(provider): Params<Provider>, request: Request) -> laravel::Result<Redirect> {
+    laravel_openid_connect::redirect(&request, provider).await
+}
+
+async fn oidc_callback(Params(provider): Params<Provider>, request: Request) -> laravel::Result<Json<Value>> {
+    let user = laravel_openid_connect::user(&request, provider).await?;
+
+    Ok(Json(json!({
+        "provider": user.provider,
+        "id": user.id,
+        "email": user.email,
+        "email_verified": user.email_verified,
+        "verified_email": user.verified_email(),
+        "name": user.name,
+        "nickname": user.nickname,
+        "given_name": user.given_name,
+        "family_name": user.family_name,
+        "avatar": user.avatar,
+        "idp": user.idp,
+        "role": user.role,
+        "groups": user.groups,
+        "sid": user.sid,
+        "id_token": user.id_token,
+        "access_token": user.token.access,
+        "refresh_token": user.token.refresh,
+        "scopes": user.approved_scopes(),
+        "token_response": user.token_response,
         "raw": user.raw,
     })))
 }
@@ -122,16 +160,26 @@ pub fn unsigned_jwt(claims: &Value) -> String {
 }
 
 fn signing_key() -> SigningKey {
-    SigningKey::from_slice(&[7u8; 32]).unwrap()
+    signing_key_for("key-1")
+}
+
+/// The provider's ES256 keys: `key-1`, and `key-2` that it rotates to.
+fn signing_key_for(kid: &str) -> SigningKey {
+    let seed = if kid == "key-2" { 8u8 } else { 7u8 };
+    SigningKey::from_slice(&[seed; 32]).unwrap()
 }
 
 pub fn signing_jwk() -> Value {
-    let point = signing_key().verifying_key().to_sec1_point(false);
+    signing_jwk_for("key-1")
+}
+
+pub fn signing_jwk_for(kid: &str) -> Value {
+    let point = signing_key_for(kid).verifying_key().to_sec1_point(false);
     let bytes = point.as_bytes();
     json!({
         "kty": "EC",
         "crv": "P-256",
-        "kid": "key-1",
+        "kid": kid,
         "alg": "ES256",
         "use": "sig",
         "x": URL_SAFE_NO_PAD.encode(&bytes[1..33]),
@@ -151,6 +199,140 @@ pub fn signed_jwt(claims: &Value) -> String {
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
 }
 
+/// A JWT signed with the provider's ES256 key, with this header.
+pub fn signed_jwt_with(header: &Value, claims: &Value) -> String {
+    let input = format!("{}.{}", encode(header), encode(claims));
+    let kid = header["kid"].as_str().unwrap_or("key-1");
+    let signature: Signature = signing_key_for(kid).sign(input.as_bytes());
+
+    format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+}
+
 pub fn encode(value: &Value) -> String {
     URL_SAFE_NO_PAD.encode(serde_json::to_vec(value).unwrap())
+}
+
+/// A fake identity provider that runs a whole login: it remembers the `nonce` and PKCE challenge
+/// the authorization redirect carried, checks the verifier at its token endpoint, and issues an ID
+/// token signed with its ES256 key.
+pub struct FakeProvider {
+    state: Arc<Mutex<FakeState>>,
+    pub http: HttpFake,
+}
+
+pub struct FakeState {
+    /// The ID token's claims, before the provider adds the login's `nonce`.
+    pub claims: Value,
+    /// The ID token's header.
+    pub header: Value,
+    pub user_info: Value,
+    pub discovery: Value,
+    pub jwks: Value,
+    pub token_response: Value,
+    pub nonce: Option<String>,
+    pub challenge: Option<String>,
+}
+
+impl FakeProvider {
+    pub fn new() -> Self {
+        let state = Arc::new(Mutex::new(FakeState {
+            claims: id_token_claims(),
+            header: json!({ "alg": "ES256", "typ": "JWT", "kid": "key-1" }),
+            user_info: json!({ "sub": "42" }),
+            discovery: discovery(),
+            jwks: json!({ "keys": [signing_jwk()] }),
+            token_response: json!({
+                "access_token": "access-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "refresh-token",
+                "scope": "openid email profile",
+            }),
+            nonce: None,
+            challenge: None,
+        }));
+
+        let discovered = state.clone();
+        let tokens = state.clone();
+        let user_info = state.clone();
+        let jwks = state.clone();
+        let http = client::fake()
+            .with(
+                "id.example.test/.well-known/openid-configuration",
+                move |_: &client::Request| discovered.lock().unwrap().discovery.clone(),
+            )
+            .with("id.example.test/oauth/token", move |request: &client::Request| {
+                tokens.lock().unwrap().token_endpoint(request)
+            })
+            .with("id.example.test/oauth/user", move |_: &client::Request| {
+                user_info.lock().unwrap().user_info.clone()
+            })
+            .with("id.example.test/oauth/jwks", move |_: &client::Request| {
+                jwks.lock().unwrap().jwks.clone()
+            })
+            .prevent_stray_requests();
+
+        Self { state, http }
+    }
+
+    pub fn change(&self, change: impl FnOnce(&mut FakeState)) -> &Self {
+        change(&mut self.state.lock().unwrap());
+        self
+    }
+
+    /// Starts a login through the package's routes and returns the authorization URL's query.
+    pub async fn authorize(&self, app: &Application) -> (HashMap<String, String>, laravel::testing::TestResponse) {
+        let redirect = app.get("/oidc/acme/redirect").await;
+        let location = Url::parse(redirect.header("location").expect("a redirect to the provider")).unwrap();
+        let query: HashMap<String, String> = location.query_pairs().into_owned().collect();
+
+        let mut state = self.state.lock().unwrap();
+        state.nonce = query.get("nonce").cloned();
+        state.challenge = query.get("code_challenge").cloned();
+
+        (query, redirect)
+    }
+
+    /// Logs in through the package's routes: the redirect, then the callback with a code.
+    pub async fn log_in(&self, app: &Application) -> laravel::testing::TestResponse {
+        let (query, redirect) = self.authorize(app).await;
+        let state = query.get("state").cloned().unwrap_or_default();
+
+        app.get(format!("/oidc/acme/callback?code=the-code&state={state}"))
+            .with_cookies_from(&redirect)
+            .await
+    }
+}
+
+impl FakeState {
+    fn token_endpoint(&self, request: &client::Request) -> client::FakeResponse {
+        let form = request.data();
+        if let Some(challenge) = &self.challenge {
+            let verifier = form["code_verifier"].as_str().unwrap_or_default();
+            if URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != *challenge {
+                return client::response()
+                    .status(400)
+                    .json(json!({ "error": "invalid_grant", "error_description": "PKCE failed" }));
+            }
+        }
+
+        let mut claims = self.claims.clone();
+        if let Some(nonce) = &self.nonce
+            && claims.get("nonce").is_none()
+        {
+            claims["nonce"] = json!(nonce);
+        }
+        let mut response = self.token_response.clone();
+        if response.get("id_token").is_none() {
+            response["id_token"] = json!(signed_jwt_with(&self.header, &claims));
+        }
+
+        client::response().json(response)
+    }
+}
+
+/// The `at_hash` of an access token signed with ES256.
+pub fn at_hash(access_token: &str) -> String {
+    let digest = Sha256::digest(access_token.as_bytes());
+    URL_SAFE_NO_PAD.encode(&digest[..16])
 }

@@ -1,167 +1,256 @@
 mod common;
 
-use common::{CLIENT_ID, ISSUER, id_token_claims, provider};
-use laravel::auth::social::{self, Provider};
-use laravel::http::client;
+use common::{CLIENT_ID, FakeProvider, ISSUER, at_hash};
 use laravel::testing::prelude::*;
-use serde_json::json;
-use url::Url;
-
-/// Starts a login and follows the provider back to the callback with a code.
-async fn log_in(app: &Application) -> laravel::testing::TestResponse {
-    app.tick("openid-connect:discover").await.unwrap();
-
-    let redirect = app.get("/auth/acme/redirect").await;
-    let location = Url::parse(redirect.header("location").expect("a redirect to the provider")).unwrap();
-    let state = location
-        .query_pairs()
-        .find(|(name, _)| name == "state")
-        .map(|(_, state)| state.into_owned())
-        .unwrap();
-
-    app.get(format!("/auth/acme/callback?code=the-code&state={state}"))
-        .with_cookies_from(&redirect)
-        .await
-}
+use laravel::time::ToSpan;
+use serde_json::{Value, json};
 
 #[laravel::test(app = common::create)]
-async fn the_login_goes_to_the_discovered_authorization_endpoint(app: Application) {
-    let _provider = provider(id_token_claims(), json!({}));
-    app.tick("openid-connect:discover").await.unwrap();
+async fn the_login_sends_state_pkce_and_a_nonce(app: Application) {
+    let provider = FakeProvider::new();
 
-    let response = app.get("/auth/acme/redirect").await;
+    let (query, _) = provider.authorize(&app).await;
 
-    let location = Url::parse(response.header("location").unwrap()).unwrap();
-    let query: std::collections::HashMap<_, _> = location.query_pairs().into_owned().collect();
-    assert_eq!(
-        location.as_str().split('?').next(),
-        Some("https://id.example.test/oauth/authorize")
-    );
     assert_eq!(query["client_id"], CLIENT_ID);
+    assert_eq!(query["response_type"], "code");
     assert_eq!(query["scope"], "openid email profile roles");
     assert_eq!(query["redirect_uri"], "https://app.example.test/auth/acme/callback");
     assert_eq!(query["code_challenge_method"], "S256");
+    assert_eq!(query["state"].len(), 40);
+    assert_eq!(query["nonce"].len(), 40);
+    assert!(!query["code_challenge"].is_empty());
 }
 
 #[laravel::test(app = common::create)]
-async fn a_login_before_discovery_fails_and_discovers_for_the_next_attempt(app: Application) {
-    let _provider = provider(id_token_claims(), json!({}));
+async fn a_verified_login_returns_the_user_and_their_tokens(app: Application) {
+    let provider = FakeProvider::new();
+    provider.change(|idp| {
+        idp.claims["name"] = json!("Taylor Otwell");
+        idp.claims["nickname"] = json!("taylor");
+        idp.claims["given_name"] = json!("Taylor");
+        idp.claims["family_name"] = json!("Otwell");
+        idp.claims["groups"] = json!(["staff"]);
+        idp.claims["at_hash"] = json!(at_hash("access-token"));
+        idp.user_info = json!({ "sub": "42", "roles": ["admin"], "iss": "https://evil.example.test" });
+    });
 
-    app.get("/auth/acme/redirect").await.assert_status(502);
-
-    laravel_openid_connect::issuer("acme")
-        .await
-        .unwrap()
-        .ensure()
-        .await
-        .unwrap();
-    app.get("/auth/acme/redirect").await.assert_redirect();
-}
-
-#[laravel::test(app = common::create)]
-async fn the_profile_combines_the_id_token_with_the_user_info(app: Application) {
-    let provider = provider(
-        id_token_claims(),
-        json!({
-            "sub": "42",
-            "name": "Taylor Otwell",
-            "preferred_username": "taylor",
-            "picture": "https://id.example.test/taylor.png",
-            "email": "taylor@example.com",
-            "email_verified": true,
-            "roles": ["admin"],
-        }),
-    );
-
-    let response = log_in(&app).await;
+    let response = provider.log_in(&app).await;
 
     response.assert_ok();
-    let profile = response.json();
-    assert_eq!(profile["provider"], "acme");
-    assert_eq!(profile["id"], "42");
-    assert_eq!(profile["name"], "Taylor Otwell");
-    assert_eq!(profile["nickname"], "taylor");
-    assert_eq!(profile["email"], "taylor@example.com");
-    assert_eq!(profile["avatar"], "https://id.example.test/taylor.png");
-    assert_eq!(profile["raw"]["roles"], json!(["admin"]));
-    assert_eq!(profile["raw"]["sid"], "op-session-1");
-    provider.assert_sent(|request| {
-        request.url() == format!("{ISSUER}/oauth/token") && request.data()["client_id"] == CLIENT_ID
+    let user = response.json();
+    assert_eq!(user["provider"], "acme");
+    assert_eq!(user["id"], "42");
+    assert_eq!(user["name"], "Taylor Otwell");
+    assert_eq!(user["nickname"], "taylor");
+    assert_eq!(user["given_name"], "Taylor");
+    assert_eq!(user["family_name"], "Otwell");
+    assert_eq!(user["groups"], json!(["staff"]));
+    assert_eq!(user["verified_email"], "taylor@example.com");
+    assert_eq!(user["sid"], "op-session-1");
+    assert_eq!(user["access_token"], "access-token");
+    assert_eq!(user["refresh_token"], "refresh-token");
+    assert_eq!(user["scopes"], json!(["openid", "email", "profile"]));
+    assert_eq!(user["raw"]["roles"], json!(["admin"]));
+    assert_eq!(user["raw"]["iss"], ISSUER);
+    assert!(user["id_token"].as_str().unwrap().starts_with("ey"));
+    assert_eq!(user["token_response"]["token_type"], "Bearer");
+}
+
+#[laravel::test(app = common::create)]
+async fn the_code_is_exchanged_with_the_pkce_verifier_and_client_secret(app: Application) {
+    let provider = FakeProvider::new();
+
+    provider.log_in(&app).await.assert_ok();
+
+    provider.http.assert_sent(|request| {
+        let form = request.data();
+        request.url() == format!("{ISSUER}/oauth/token")
+            && form["grant_type"] == "authorization_code"
+            && form["code"] == "the-code"
+            && form["redirect_uri"] == "https://app.example.test/auth/acme/callback"
+            && form["code_verifier"]
+                .as_str()
+                .is_some_and(|verifier| verifier.len() == 64)
+            && form["client_id"] == CLIENT_ID
+            && form["client_secret"] == "secret"
+    });
+    provider.http.assert_sent(|request| {
+        request.url() == format!("{ISSUER}/oauth/user") && request.has_header("authorization", "Bearer access-token")
     });
 }
 
 #[laravel::test(app = common::create)]
-async fn an_unverified_email_is_not_offered_for_linking(app: Application) {
-    let mut claims = id_token_claims();
-    claims["email_verified"] = json!(false);
-    let _provider = provider(claims, json!({ "sub": "42", "email_verified": false }));
+async fn the_client_authenticates_with_basic_when_the_provider_advertises_it(app: Application) {
+    let provider = FakeProvider::new();
+    provider.change(|idp| {
+        idp.discovery["token_endpoint_auth_methods_supported"] = json!(["client_secret_basic", "client_secret_post"]);
+    });
 
-    let response = log_in(&app).await;
+    provider.log_in(&app).await.assert_ok();
 
-    response.assert_ok();
-    assert_eq!(response.json()["email"], json!(null));
+    provider.http.assert_sent(|request| {
+        request.url() == format!("{ISSUER}/oauth/token")
+            && request
+                .header("authorization")
+                .is_some_and(|value| value.starts_with("Basic "))
+            && request.data().get("client_secret").is_none()
+    });
 }
 
 #[laravel::test(app = common::create)]
-async fn an_id_token_from_another_issuer_is_refused(app: Application) {
-    let mut claims = id_token_claims();
-    claims["iss"] = json!("https://evil.example.test");
-    let _provider = provider(claims, json!({ "sub": "42" }));
+async fn a_callback_with_another_state_is_refused(app: Application) {
+    let provider = FakeProvider::new();
+    let (_, redirect) = provider.authorize(&app).await;
 
-    log_in(&app).await.assert_status(502);
+    app.get("/oidc/acme/callback?code=the-code&state=forged")
+        .with_cookies_from(&redirect)
+        .await
+        .assert_status(403);
 }
 
 #[laravel::test(app = common::create)]
-async fn an_expired_id_token_is_refused(app: Application) {
-    let mut claims = id_token_claims();
-    claims["exp"] = json!(laravel::now().timestamp().as_second() - 3600);
-    let _provider = provider(claims, json!({ "sub": "42" }));
+async fn a_callback_works_once(app: Application) {
+    let provider = FakeProvider::new();
+    let (query, redirect) = provider.authorize(&app).await;
+    let callback = format!("/oidc/acme/callback?code=the-code&state={}", query["state"]);
 
-    log_in(&app).await.assert_status(502);
+    let first = app.get(&callback).with_cookies_from(&redirect).await;
+    first.assert_ok();
+    app.get(&callback).with_cookies_from(&first).await.assert_status(403);
+}
+
+#[laravel::test(app = common::create)]
+async fn a_cancelled_login_is_denied(app: Application) {
+    let provider = FakeProvider::new();
+    let (query, redirect) = provider.authorize(&app).await;
+
+    app.get(format!(
+        "/oidc/acme/callback?error=access_denied&state={}",
+        query["state"]
+    ))
+    .with_cookies_from(&redirect)
+    .await
+    .assert_status(403);
+}
+
+#[laravel::test(app = common::create)]
+async fn a_failed_pkce_check_fails_the_login(app: Application) {
+    let provider = FakeProvider::new();
+    let (query, redirect) = provider.authorize(&app).await;
+    provider.change(|idp| idp.challenge = Some("another-challenge".into()));
+
+    app.get(format!("/oidc/acme/callback?code=the-code&state={}", query["state"]))
+        .with_cookies_from(&redirect)
+        .await
+        .assert_status(502);
+}
+
+type Change = Box<dyn FnOnce(&mut common::FakeState)>;
+
+/// Logs in with the ID token's claims or header changed, and returns the failure's message.
+async fn refused(app: &Application, change: impl FnOnce(&mut common::FakeState)) -> String {
+    let provider = FakeProvider::new();
+    provider.change(change);
+
+    let response = provider.log_in(app).await;
+
+    response.assert_status(502);
+    response.text()
+}
+
+#[laravel::test(app = common::create)]
+async fn id_tokens_that_fail_a_check_are_refused(app: Application) {
+    let now = laravel::now().timestamp().as_second();
+    let cases: Vec<(&str, Change)> = vec![
+        ("another nonce", Box::new(|idp| idp.claims["nonce"] = json!("replayed"))),
+        (
+            "issued by",
+            Box::new(|idp| idp.claims["iss"] = json!("https://evil.example.test")),
+        ),
+        (
+            "meant for this application",
+            Box::new(|idp| idp.claims["aud"] = json!("someone-else")),
+        ),
+        (
+            "another party",
+            Box::new(|idp| idp.claims["azp"] = json!("someone-else")),
+        ),
+        ("expired", Box::new(move |idp| idp.claims["exp"] = json!(now - 3600))),
+        (
+            "no `exp`",
+            Box::new(|idp| drop(idp.claims.as_object_mut().unwrap().remove("exp"))),
+        ),
+        (
+            "no `sub`",
+            Box::new(|idp| drop(idp.claims.as_object_mut().unwrap().remove("sub"))),
+        ),
+        (
+            "at_hash",
+            Box::new(|idp| idp.claims["at_hash"] = json!(at_hash("another-token"))),
+        ),
+        ("`none`", Box::new(|idp| idp.header["alg"] = json!("none"))),
+        ("`HS256`", Box::new(|idp| idp.header["alg"] = json!("HS256"))),
+        ("publish", Box::new(|idp| idp.header["kid"] = json!("unknown"))),
+        (
+            "invalid signature",
+            Box::new(|idp| idp.token_response["id_token"] = json!(tampered(&idp.claims))),
+        ),
+        (
+            "no ID token",
+            Box::new(|idp| idp.token_response["id_token"] = json!("")),
+        ),
+    ];
+
+    for (problem, change) in cases {
+        let message = refused(&app, change).await;
+        assert!(message.contains(problem), "{message} should mention {problem}");
+    }
+}
+
+fn tampered(claims: &Value) -> String {
+    let token = common::signed_jwt_with(&json!({ "alg": "ES256", "kid": "key-1" }), claims);
+    let (input, _) = token.rsplit_once('.').unwrap();
+    let mut other = claims.clone();
+    other["sub"] = json!("mallory");
+    let (_, signature) = common::signed_jwt_with(&json!({ "alg": "ES256", "kid": "key-1" }), &other)
+        .rsplit_once('.')
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .unwrap();
+    format!("{input}.{signature}")
 }
 
 #[laravel::test(app = common::create)]
 async fn user_info_for_another_user_is_refused(app: Application) {
-    let _provider = provider(
-        id_token_claims(),
-        json!({ "sub": "43", "email": "mallory@example.com" }),
-    );
+    let message = refused(&app, |idp| idp.user_info = json!({ "sub": "43" })).await;
 
-    log_in(&app).await.assert_status(502);
+    assert!(message.contains("another user"), "{message}");
 }
 
 #[laravel::test(app = common::create)]
-async fn a_discovery_document_for_another_issuer_is_refused(_app: Application) {
-    let mut discovery = common::discovery();
-    discovery["issuer"] = json!("https://evil.example.test");
-    let _http = client::fake().with("id.example.test/*", discovery);
+async fn a_rotated_key_is_fetched_again(app: Application) {
+    let provider = FakeProvider::new();
+    provider.log_in(&app).await.assert_ok();
+    let fetches = || {
+        provider
+            .http
+            .sent()
+            .iter()
+            .filter(|request| request.url().ends_with("/jwks"))
+            .count()
+    };
+    assert_eq!(fetches(), 1);
 
-    let issuer = laravel_openid_connect::issuer("acme").await.unwrap();
+    provider.change(|idp| {
+        idp.header["kid"] = json!("key-2");
+        idp.jwks = json!({ "keys": [common::signing_jwk_for("key-2")] });
+    });
 
-    assert!(
-        issuer
-            .discover()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("evil.example.test")
-    );
-    assert!(issuer.metadata().is_none());
-}
+    // Within a minute of the last fetch, an unknown key doesn't fetch the keys again, so forged
+    // tokens can't make every request fetch them...
+    provider.log_in(&app).await.assert_status(502);
+    assert_eq!(fetches(), 1);
 
-#[laravel::test(app = common::create)]
-async fn tests_can_fake_the_provider_like_any_other(app: Application) {
-    let social = social::fake().with(
-        "acme",
-        social::User::fake("42")
-            .name("Taylor")
-            .verified_email("taylor@example.com"),
-    );
-
-    app.get("/auth/acme/redirect").await.assert_redirect();
-    social.assert_redirected(Provider::new("acme"));
-
-    let response = app.get("/auth/acme/callback").await;
-    response.assert_ok();
-    assert_eq!(response.json()["id"], "42");
+    app.travel(2.minutes());
+    provider.log_in(&app).await.assert_ok();
+    assert_eq!(fetches(), 2);
 }
