@@ -116,14 +116,13 @@ impl PendingLogout {
         self
     }
 
-    /// Sends the browser to the provider's end session endpoint, or straight to `return_to` when
-    /// the provider has none. An Inertia visit gets a `409` with `X-Inertia-Location`, so the
-    /// browser leaves with a full page load.
+    /// Sends the browser to the provider's end session endpoint. An Inertia visit gets a `409`
+    /// with `X-Inertia-Location`, so the browser leaves with a full page load.
     ///
     /// # Errors
     ///
     /// Fails with a `404` when no OpenID Connect provider is registered under the name, and with a
-    /// `502` when the provider can't be discovered.
+    /// `502` when the provider can't be discovered or has no end session endpoint, such as Google.
     pub async fn redirect(self, request: &Request) -> laravel::Result<Redirect> {
         let issuer = issuer(self.provider.clone()).await?;
         let metadata = issuer.ensure().await?;
@@ -139,8 +138,12 @@ impl PendingLogout {
             .or_else(|| issuer.settings().post_logout_redirect_uri.clone())
             .map(|url| laravel::url::to(&url));
 
+        // As socialiteproviders/openidconnect does, a provider without an end session endpoint,
+        // such as Google, can't log the user out.
         let Some(endpoint) = &metadata.end_session_endpoint else {
-            return Ok(Redirect::to(return_to.unwrap_or_else(|| laravel::url::to("/"))));
+            return Err(issuer
+                .error("it has no end session endpoint, so it can't log the user out")
+                .into());
         };
         let mut url =
             Url::parse(endpoint).map_err(|error| issuer.error(format!("invalid end session endpoint: {error}")))?;

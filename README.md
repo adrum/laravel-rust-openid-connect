@@ -231,7 +231,7 @@ pub async fn destroy(auth: Auth<User>, request: Request) -> laravel::Result<Redi
 }
 ```
 
-`.id_token_hint(..)` sends another ID token, such as one you stored to log out from elsewhere, and `.with(..)` adds parameters such as `logout_hint`. A provider without an end session endpoint sends the browser straight to `return_to`, or `/`.
+`.id_token_hint(..)` sends another ID token, such as one you stored to log out from elsewhere, and `.with(..)` adds parameters such as `logout_hint`. Logging out fails with a `502` for a provider without an end session endpoint, such as Google, as upstream's `logout()` throws: log the user out of your app alone there.
 
 The logout also sends a random `state` and keeps it in the session. To log the user out of your app only once the provider has, return the logout's redirect alone, then check the state on the `return_to` route. It works once, so a replayed redirect fails:
 
@@ -311,7 +311,6 @@ This is the Laravel for Rust counterpart of [socialiteproviders/openidconnect](h
 - HMAC is never accepted, even with a shared secret as `JWT_PUBLIC_KEY`, which the reference allows.
 - The user info endpoint never replaces the ID token's own claims (`iss`, `sub`, `aud`, `nonce` and so on), where the reference merges it over all of them. `{NAME}_USER_INFO` can also read it on every login, or never.
 - Stricter: RSA keys need 2048 bits, logout tokens' `typ` and `azp` are checked when present, and Entra's issuer template is refused for a token without a `tid`.
-- A logout from a provider without an end session endpoint, such as Google, sends the browser to `return_to` rather than failing, as the Go sibling does.
 - `refresh_token` fails on an OAuth error response rather than returning it.
 - Beyond the reference: the back-channel logout route and its event, the login's ID token kept in the session for `id_token_hint`, public clients, and each provider registered with social login.
 

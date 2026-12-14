@@ -38,6 +38,16 @@ async fn logging_out_goes_to_the_end_session_endpoint(app: Application) {
 }
 
 #[laravel::test(app = common::create)]
+async fn logging_out_fails_without_an_end_session_endpoint(app: Application) {
+    let provider = FakeProvider::new();
+    provider.change(|state| {
+        state.discovery.as_object_mut().unwrap().remove("end_session_endpoint");
+    });
+
+    app.post("/logout").await.assert_status(502);
+}
+
+#[laravel::test(app = common::create)]
 async fn logging_out_sends_the_logins_id_token_once(app: Application) {
     let provider = FakeProvider::new();
     let login = provider.log_in(&app).await;
