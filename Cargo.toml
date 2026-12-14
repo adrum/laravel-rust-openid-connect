@@ -1,6 +1,6 @@
 [package]
 name = "laravel-openid-connect"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.99"
 description = "An OpenID Connect client for Laravel for Rust: verified logins, built-in providers, RP-initiated and back-channel logout."
